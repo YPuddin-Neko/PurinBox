@@ -5,6 +5,7 @@ import io
 import time
 import argparse
 import json
+import re
 import subprocess
 import sys
 import venv
@@ -94,7 +95,54 @@ def environment_ready(python):
     return python.is_file() and subprocess.run([str(python), '-c', PROBE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def prepare(target, device):
+def triton_windows_spec(torch_version):
+    """Match triton-windows minor version to the installed PyTorch 2.x release."""
+    match = re.match(r'^(\d+)\.(\d+)', (torch_version or '').strip())
+    if not match:
+        return None
+    major, minor = int(match.group(1)), int(match.group(2))
+    if major != 2 or minor < 4:
+        return None
+    if minor <= 5:
+        return 'triton-windows>=3.1,<3.2'
+    triton_minor = minor - 4
+    return f'triton-windows>=3.{triton_minor},<3.{triton_minor + 1}'
+
+
+def ensure_windows_triton(target, python):
+    """Best-effort triton-windows installation on Windows CUDA; never blocks GBC startup."""
+    if subprocess.run([str(python), '-c', 'import triton'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        return
+    probe = subprocess.run(
+        [str(python), '-c', 'import torch; print(torch.__version__ if torch.version.cuda else "")'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+    )
+    torch_version = probe.stdout.strip() if probe.returncode == 0 else ''
+    if not torch_version:
+        return
+    marker = target / '.triton-windows-attempted'
+    try:
+        if marker.is_file() and marker.read_text(encoding='utf-8').strip() == torch_version:
+            return
+    except OSError:
+        pass
+    spec = triton_windows_spec(torch_version)
+    try:
+        marker.write_text(torch_version + '\n', encoding='utf-8')
+    except OSError:
+        pass
+    if not spec:
+        return
+    emit('正在安装 GBC Triton 加速组件（triton-windows）')
+    progress('@pythonEnv.installingDep|triton-windows|1|1', 50)
+    try:
+        run([str(python), '-m', 'pip', 'install', '--only-binary=:all:', spec])
+        emit('GBC Triton 加速组件已就绪')
+    except Exception:
+        emit('跳过可选 Triton 加速组件，将使用标准 GPU 加速模式')
+
+
+def prepare(target, device, gpu_accel=False):
     python = target / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
     if not python.is_file():
         emit('正在创建 GBC 环境')
@@ -117,6 +165,8 @@ def prepare(target, device):
         emit('正在安装 GBC GPU 依赖')
         progress('@pythonEnv.installingDep|torch / torchvision|1|1')
         run([str(python), '-m', 'pip', 'install', '--upgrade', 'torch', 'torchvision', '--index-url', 'https://download.pytorch.org/whl/cu128'])
+    if gpu_accel and sys.platform == 'win32' and device == 'cuda':
+        ensure_windows_triton(target, python)
     return python
 
 
@@ -167,6 +217,7 @@ def main():
     parser.add_argument('--detector', type=Path)
     parser.add_argument('--embedder', type=Path)
     parser.add_argument('--device', choices=['cpu', 'cuda', 'mps'], default='cpu')
+    parser.add_argument('--gpu-accel', action='store_true')
     parser.add_argument('--download-models', action='store_true')
     args = parser.parse_args()
     if sys.version_info < (3, 11):
@@ -174,7 +225,7 @@ def main():
     if args.download_models:
         download_models(args.models, args.detector, args.embedder)
         return
-    python = prepare(args.env, args.device)
+    python = prepare(args.env, args.device, gpu_accel=args.gpu_accel)
     if args.models:
         command = [str(python), __file__, '--download-models', '--models', str(args.models)]
         for flag, path in [('--detector', args.detector), ('--embedder', args.embedder)]:

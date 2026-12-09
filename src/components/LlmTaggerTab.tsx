@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Hash, MessageSquare } from 'lucide-react';
+import { Clock, Hash, MessageSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ProcessButton from './ProcessButton';
 import ProgressLog from './ProgressLog';
@@ -12,11 +12,12 @@ import Switch from './ui/Switch';
 import { useLlmBatchRun } from '../hooks/useLlmBatchRun';
 import { useTaggerJsonSimplified } from '../hooks/useTaggerJsonSimplified';
 import { getDefaultPrompts, switchDefaultPrompts } from '../utils/llmPrompts';
-import { LLM_TAGGER_DEFAULTS, SHORT_REPLY_THRESHOLD, buildLlmTaggerOptions, type TagFileFormat } from '../api/commandOptions';
-import { storedCount } from '../utils/hybridSettings';
+import { LLM_TAGGER_DEFAULTS, REQUEST_TIMEOUT_SEC, SHORT_REPLY_THRESHOLD, buildLlmTaggerOptions, type TagFileFormat } from '../api/commandOptions';
+import { storedCount, storedTimeout } from '../utils/hybridSettings';
 
 const ICON = { width: 13, height: 13, color: 'var(--color-text-tertiary)' } as const;
 const SHORT_REPLY_KEY = 'llm_tagger_short_reply_threshold';
+const REQUEST_TIMEOUT_KEY = 'llm_tagger_request_timeout_sec';
 
 export default function LlmTaggerTab() {
   const { t } = useTranslation();
@@ -32,6 +33,13 @@ export default function LlmTaggerTab() {
       return SHORT_REPLY_THRESHOLD.default;
     }
   });
+  const [requestTimeoutSec, setRequestTimeoutSec] = useState(() => {
+    try {
+      return storedTimeout(localStorage.getItem(REQUEST_TIMEOUT_KEY), REQUEST_TIMEOUT_SEC.default, REQUEST_TIMEOUT_SEC.max);
+    } catch {
+      return REQUEST_TIMEOUT_SEC.default;
+    }
+  });
   const [skipExisting, setSkipExisting] = useState(false);
   const [outputFormat, setOutputFormat] = useState<TagFileFormat>('txt');
   const [jsonSimplified, setJsonSimplified] = useTaggerJsonSimplified();
@@ -41,6 +49,9 @@ export default function LlmTaggerTab() {
   useEffect(() => {
     try { localStorage.setItem(SHORT_REPLY_KEY, String(shortReplyThreshold)); } catch { /* 配额满等，忽略 */ }
   }, [shortReplyThreshold]);
+  useEffect(() => {
+    try { localStorage.setItem(REQUEST_TIMEOUT_KEY, String(requestTimeoutSec)); } catch { /* 配额满等，忽略 */ }
+  }, [requestTimeoutSec]);
 
   // 输出格式变化（包括在 Tagger 打标子页改了简化格式）时，仍是默认值的提示词换成新格式的默认值
   useEffect(() => {
@@ -73,6 +84,7 @@ export default function LlmTaggerTab() {
           json_simplified: jsonSimplified,
           request_interval_ms: requestIntervalMs,
           concurrency: sampling.concurrency,
+          request_timeout_sec: requestTimeoutSec,
         }),
       }),
     });
@@ -109,6 +121,14 @@ export default function LlmTaggerTab() {
             <LlmSamplingFields value={sampling} onChange={setSampling} image samplingFirst extra={maxTokensField}
               shortReplyWarning={{ value: shortReplyThreshold, onChange: setShortReplyThreshold }}
               imageSizePlaceholder={t('llmTagger.imageSizePlaceholder')} />
+            <div className="form-group" style={{ marginBottom: 0, width: 'calc((100% - var(--space-3)) / 2)' }}>
+              <label className="form-label" htmlFor={`${ids}-request-timeout`} title={t('llmApi.requestTimeoutTip')} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Clock style={ICON} /> {t('llmApi.requestTimeout')}
+              </label>
+              <NumberInput id={`${ids}-request-timeout`} integer min={REQUEST_TIMEOUT_SEC.min} max={REQUEST_TIMEOUT_SEC.max} step={1}
+                fallback={REQUEST_TIMEOUT_SEC.default} value={requestTimeoutSec} onChange={setRequestTimeoutSec}
+                title={t('llmApi.requestTimeoutTip')} />
+            </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Switch id={`${ids}-skip`} checked={skipExisting} onChange={setSkipExisting} />
               <label className="form-label" htmlFor={`${ids}-skip`} style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>

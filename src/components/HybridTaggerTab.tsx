@@ -2,13 +2,14 @@ import GbcAnalysisFields, { useGbcAnalysisLimits } from './GbcAnalysisFields';
 import { useGbcOptions, type GbcModels } from '../hooks/useGbcOptions';
 import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Hash, Save, Trash2, RotateCcw } from 'lucide-react';
+import { Clock, Hash, Save, Trash2, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { errorText, listen } from '../utils/tauriRuntime';
 import { Modal } from './Modal';
 import ProgressLog from './ProgressLog';
 import ProcessButton from './ProcessButton';
 import CustomSelect from './CustomSelect';
+import NumberInput from './ui/NumberInput';
 import TaggerModelSelect from './TaggerModelSelect';
 import Checkbox from './Checkbox';
 import Switch from './ui/Switch';
@@ -26,14 +27,14 @@ import { useBatchRunStats } from '../hooks/useBatchRunStats';
 import { settledTaskStatus } from '../hooks/useBatchTask';
 import { useLlmApiConfig } from '../hooks/useLlmApiConfig';
 import { isTaggerCategory, splitOutputFormat, toIntervalMs, type TagOutputChoice } from '../utils/taggerOptions';
-import { initialSkipExisting, loadHybridSettings, saveHybridSettings, storedCount, storedNumber } from '../utils/hybridSettings';
+import { initialSkipExisting, loadHybridSettings, saveHybridSettings, storedCount, storedNumber, storedTimeout } from '../utils/hybridSettings';
 import {
   applyHybridPreset, compatibleHybridFormat, defaultHybridPrompt, hybridBuiltinPreset, parseHybridPresets,
   restoreHybridSelection, saveHybridPreset, type HybridPromptPreset, type HybridVlmValues,
 } from '../utils/hybridPresets';
 import { HYBRID_PROMPT_JSON, HYBRID_PROMPT_TXT, applyTriggerWord } from '../utils/llmPrompts';
 import {
-  IMAGE_DETAILS, SHORT_REPLY_THRESHOLD, buildTaggerOptions, isOneOf,
+  IMAGE_DETAILS, REQUEST_TIMEOUT_SEC, SHORT_REPLY_THRESHOLD, buildTaggerOptions, isOneOf,
   type PrepareHybridTagsOptions, type ProcessResult, type TagRefineOptions,
 } from '../api/commandOptions';
 
@@ -101,6 +102,8 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
   const [presetId, setPresetId] = useState(restored.presetId);
   const [shortReplyThreshold, setShortReplyThreshold] = useState(() =>
     storedCount(sv.shortReplyThreshold, SHORT_REPLY_THRESHOLD.default, SHORT_REPLY_THRESHOLD.max));
+  const [requestTimeoutSec, setRequestTimeoutSec] = useState(() =>
+    storedTimeout(sv.requestTimeoutSec, REQUEST_TIMEOUT_SEC.default, REQUEST_TIMEOUT_SEC.max));
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
   const [triggerWord, setTriggerWord] = useState(() => {
@@ -149,11 +152,12 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
       modelName: api.modelName,
       temperature: String(sampling.temperature), topP: String(sampling.topP), imageSize: String(sampling.imageSize),
       shortReplyThreshold: String(shortReplyThreshold),
+      requestTimeoutSec: String(requestTimeoutSec),
       imageDetail: sampling.imageDetail, concurrency: String(sampling.concurrency), intervalSec: String(sampling.intervalSec),
       outputFormat, presetId, prompt, gbcEnabled,
     });
   }, [selectedModel, genTh, charTh, useGpu, replaceUnderscore, escapeParentheses, preferExisting, skipExisting,
-    enabledCats, api.modelName, sampling, outputFormat, shortReplyThreshold, presetId, prompt, gbcEnabled]);
+    enabledCats, api.modelName, sampling, outputFormat, shortReplyThreshold, requestTimeoutSec, presetId, prompt, gbcEnabled]);
 
   // 准备与本地打标走 tagger-progress，VLM 调优走 tag-refine-progress，统一进日志与进度条
   useEffect(() => {
@@ -349,6 +353,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
           short_reply_threshold: shortReplyThreshold,
           request_interval_ms: toIntervalMs(sampling.intervalSec),
           concurrency: sampling.concurrency,
+          request_timeout_sec: requestTimeoutSec,
           recursive,
           // JSON 写回：回复带字段分段时按 LLM 的归属重排 count/appearance/tags/environment，
           // 没有分段时差量写回（保留原字段归属，只应用增删）
@@ -508,12 +513,22 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
               </div>
             </div>
             <div className="hybrid-output-options">
-              <div className="hybrid-threshold-option">
-                <label className="form-label" htmlFor="hybrid-short-reply-threshold" title={t('llmApi.shortReplyThresholdTip')}>
-                  <span>{t('llmApi.shortReplyThreshold')}</span>
-                  <span className="hybrid-threshold-value">{shortReplyThreshold}</span>
-                </label>
-                <input id="hybrid-short-reply-threshold" type="range" min={SHORT_REPLY_THRESHOLD.min} max={SHORT_REPLY_THRESHOLD.max} step={1} value={shortReplyThreshold} onChange={e => setShortReplyThreshold(Number(e.target.value))} />
+              <div className="hybrid-output-row">
+                <div className="hybrid-threshold-option">
+                  <label className="form-label" htmlFor="hybrid-short-reply-threshold" title={t('llmApi.shortReplyThresholdTip')}>
+                    <span>{t('llmApi.shortReplyThreshold')}</span>
+                    <span className="hybrid-threshold-value">{shortReplyThreshold}</span>
+                  </label>
+                  <input id="hybrid-short-reply-threshold" type="range" min={SHORT_REPLY_THRESHOLD.min} max={SHORT_REPLY_THRESHOLD.max} step={1} value={shortReplyThreshold} onChange={e => setShortReplyThreshold(Number(e.target.value))} />
+                </div>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label className="form-label" htmlFor="hybrid-request-timeout" title={t('llmApi.requestTimeoutTip')} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <Clock style={{ width: 12, height: 12, color: 'var(--color-text-tertiary)' }} /> {t('llmApi.requestTimeout')}
+                  </label>
+                  <NumberInput id="hybrid-request-timeout" integer min={REQUEST_TIMEOUT_SEC.min} max={REQUEST_TIMEOUT_SEC.max} step={1}
+                    fallback={REQUEST_TIMEOUT_SEC.default} value={requestTimeoutSec} onChange={setRequestTimeoutSec}
+                    title={t('llmApi.requestTimeoutTip')} />
+                </div>
               </div>
               <span title={preferExisting ? undefined : t('hybridTagger.skipExistingRequiresReuse')}>
                 <Checkbox checked={skipExisting} onChange={setSkipExisting} disabled={processing || !preferExisting} size={14} label={t('hybridTagger.skipExisting')} />

@@ -19,6 +19,7 @@ export interface HybridSettings {
   temperature?: string;
   topP?: string;
   shortReplyThreshold?: string;
+  requestTimeoutSec?: string;
   imageSize?: string;
   imageDetail?: string;
   concurrency?: string;
@@ -70,4 +71,12 @@ export function storedCount(value: unknown, fallback: number, max: number): numb
     : typeof value === 'string' ? parseInt(value, 10)
       : NaN;
   return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : fallback;
+}
+
+/** 保存的超时秒数（允许 -1 或 0 表示不限超时）；缺省、非法或小于 -1 时用 fallback */
+export function storedTimeout(value: unknown, fallback: number, max: number): number {
+  const n = typeof value === 'number' ? Math.trunc(value)
+    : typeof value === 'string' && value.trim() !== '' ? parseInt(value, 10)
+      : NaN;
+  return Number.isFinite(n) && n >= -1 ? Math.min(n, max) : fallback;
 }

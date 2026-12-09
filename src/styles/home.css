@@ -199,14 +199,6 @@
   height: 18px;
 }
 
-.home-domain-count {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 6px;
-}
-
 .home-domain-title {
   font-size: 13.5px;
   font-weight: 700;

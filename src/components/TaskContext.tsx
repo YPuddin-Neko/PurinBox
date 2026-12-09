@@ -1,8 +1,9 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, ReactNode } from 'react';
 import { listen } from '../utils/tauriRuntime';
 import i18next from 'i18next';
-import { EVENT_TASK_MAP } from '../appRegistry';
+import { EVENT_TASK_MAP, TASK_ROUTE_MAP } from '../appRegistry';
 import { RunIdGate, resolveProgressMessage, type UnifiedProgressPayload } from '../hooks/useUnifiedTaskLogs';
+import { recordToolUsage } from '../utils/toolUsage';
 
 /** warning：跑完了但有文件失败 */
 export type TaskStatus = 'running' | 'done' | 'warning' | 'error' | 'cancelled';
@@ -88,6 +89,8 @@ export function TaskProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const addTask = useCallback((id: string, name: string) => {
+    const route = TASK_ROUTE_MAP[id];
+    if (route) recordToolUsage(route);
     activeTasks.current.add(id);
     erroredTasks.current.delete(id);
     for (const eventName of TASK_EVENTS[id] ?? []) gateFor(eventName).begin();

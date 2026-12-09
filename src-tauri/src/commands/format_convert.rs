@@ -1,4 +1,4 @@
-use super::image_io::{decode_image, sniff_format};
+use super::image_io::{decode_image, encode_avif, sniff_format};
 use super::{
     collect_files_matching, copy_file_safe, has_extension, is_supported_image_file,
     output_path_for_input, path_key_ci, ProcessResult,
@@ -6,6 +6,7 @@ use super::{
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Cursor;
 use std::path::Path;
 
 use super::batch::{BatchJob, FileBatch, FileOutcome};
@@ -16,7 +17,7 @@ static JOB: BatchJob = BatchJob::new("格式转换");
 pub struct FormatConvertOptions {
     pub input_path: String,
     pub output_path: String,
-    /// 目标格式: "png" | "jpg" | "jpeg" | "bmp" | "webp"
+    /// 目标格式: "png" | "jpg" | "jpeg" | "bmp" | "webp" | "avif"
     pub target_format: String,
     #[serde(default)]
     pub recursive: bool,
@@ -94,7 +95,7 @@ fn convert_format_sync<R: tauri::Runtime>(
     let output_dir = Path::new(&options.output_path);
     std::fs::create_dir_all(output_dir).map_err(|e| format!("无法创建输出目录: {}", e))?;
     let files = collect_files_matching(input, options.recursive, Some(output_dir), |p| {
-        is_supported_image_file(p) || has_extension(p, &["psd"])
+        is_supported_image_file(p) || has_extension(p, &["psd", "avif"])
     })?;
     let target_ext = options.target_format.to_lowercase();
     let target_format = ImageFormat::from_extension(&target_ext);
@@ -167,6 +168,13 @@ fn converted_output(
 
 fn convert_to(file_path: &Path, output_path: &Path, target_ext: &str) -> Result<(), String> {
     let img = open_image(file_path)?;
+
+    if target_ext == "avif" {
+        let mut buf = Cursor::new(Vec::new());
+        encode_avif(&img, &mut buf, 6, 85).map_err(|e| format!("无法编码图片: {}", e))?;
+        return std::fs::write(output_path, buf.into_inner())
+            .map_err(|e| format!("无法保存图片: {}", e));
+    }
 
     let img = match target_ext {
         "jpg" | "jpeg" | "bmp" => DynamicImage::ImageRgb8(img.to_rgb8()),
@@ -278,5 +286,57 @@ mod tests {
             assert_eq!(&std::fs::read(root.join(name)).unwrap(), bytes, "{}", name);
         }
         assert!(root.join("Fail/c.png").is_file());
+    }
+
+    #[test]
+    fn avif_conversion_round_trip_and_direct_copy() {
+        let root = TempDir::new("convert_avif");
+        let src_png_dir = root.join("src_png");
+        let avif_dir = root.join("to_avif");
+        let png_back_dir = root.join("avif_to_png");
+        let jpg_back_dir = root.join("avif_to_jpg");
+        let copy_in_dir = root.join("copy_in");
+        let copy_out_dir = root.join("copy_out");
+        std::fs::create_dir_all(&src_png_dir).unwrap();
+        std::fs::create_dir_all(&copy_in_dir).unwrap();
+
+        rgb().save(src_png_dir.join("photo.png")).unwrap();
+        let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(12, 12, |x, _| {
+            if x < 6 {
+                image::Rgba([200, 50, 50, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        }));
+        rgba.save(src_png_dir.join("alpha.png")).unwrap();
+
+        // PNG -> AVIF
+        let to_avif = convert(&src_png_dir, &avif_dir, "avif");
+        assert_eq!((to_avif.success_count, to_avif.fail_count), (2, 0));
+        assert_eq!(sniff_format(&avif_dir.join("photo.avif")), Some(ImageFormat::Avif));
+        assert_eq!(sniff_format(&avif_dir.join("alpha.avif")), Some(ImageFormat::Avif));
+
+        // AVIF -> PNG（能识别目录中的 .avif 文件，且透明通道不丢失）
+        let back_png = convert(&avif_dir, &png_back_dir, "png");
+        assert_eq!((back_png.success_count, back_png.fail_count), (2, 0));
+        assert_eq!(real_format(&png_back_dir.join("photo.png")), ImageFormat::Png);
+        let alpha_png = decode_image(&png_back_dir.join("alpha.png")).unwrap().to_rgba8();
+        assert!(alpha_png.get_pixel(1, 6).0[3] > 230);
+        assert!(alpha_png.get_pixel(10, 6).0[3] < 25);
+
+        // AVIF -> JPG
+        let back_jpg = convert(&avif_dir, &jpg_back_dir, "jpg");
+        assert_eq!((back_jpg.success_count, back_jpg.fail_count), (2, 0));
+        assert_eq!(real_format(&jpg_back_dir.join("photo.jpg")), ImageFormat::Jpeg);
+
+        // AVIF -> AVIF（包含扩展名为 .jpg 的真 AVIF）：按内容识别直接复制，不重复编码
+        let avif_bytes = std::fs::read(avif_dir.join("photo.avif")).unwrap();
+        std::fs::write(copy_in_dir.join("real.avif"), &avif_bytes).unwrap();
+        std::fs::write(copy_in_dir.join("avif_named.jpg"), &avif_bytes).unwrap();
+        let copy_res = convert(&copy_in_dir, &copy_out_dir, "avif");
+        assert_eq!((copy_res.success_count, copy_res.fail_count), (2, 0));
+        assert_eq!(std::fs::read(copy_out_dir.join("real.avif")).unwrap(), avif_bytes);
+        assert_eq!(std::fs::read(copy_out_dir.join("avif_named.avif")).unwrap(), avif_bytes);
+        assert!(!copy_out_dir.join("avif_named.jpg").exists());
     }
 }

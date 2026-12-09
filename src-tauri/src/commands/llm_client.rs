@@ -17,11 +17,32 @@ const DEFAULT_IMAGE_MAX_SIDE: u32 = 1024;
 /// 节流等待期间检查取消标志的间隔
 const THROTTLE_POLL: Duration = Duration::from_millis(200);
 
-/// LLM 请求用的 HTTP 客户端：仅当开启 llm_proxy 时走应用内代理，超时见 build_http_client_for_llm
-pub(crate) fn llm_http_client() -> Result<reqwest::Client, String> {
-    super::proxy_config::build_http_client_for_llm()
+/// 单次 LLM 请求的默认读超时（秒）；≤0（如 -1 或 0）表示不限超时
+pub const DEFAULT_REQUEST_TIMEOUT_SEC: i32 = super::proxy_config::DEFAULT_LLM_READ_TIMEOUT_SEC as i32;
+
+pub fn default_request_timeout_sec() -> i32 {
+    DEFAULT_REQUEST_TIMEOUT_SEC
+}
+
+/// 将超时秒数转换为 reqwest 读超时（≤0 表示不限超时）
+pub(crate) fn read_timeout_from_sec(timeout_sec: i32) -> Option<Duration> {
+    if timeout_sec <= 0 {
+        None
+    } else {
+        Some(Duration::from_secs(timeout_sec as u64))
+    }
+}
+
+/// LLM 请求用的 HTTP 客户端（支持手动指定读超时秒数，≤0 表示不限超时）
+pub(crate) fn llm_http_client_with_timeout(timeout_sec: i32) -> Result<reqwest::Client, String> {
+    super::proxy_config::build_http_client_for_llm_with_timeout(read_timeout_from_sec(timeout_sec))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
+}
+
+/// LLM 请求用的 HTTP 客户端：仅当开启 llm_proxy 时走应用内代理，默认读超时 300s
+pub(crate) fn llm_http_client() -> Result<reqwest::Client, String> {
+    llm_http_client_with_timeout(DEFAULT_REQUEST_TIMEOUT_SEC)
 }
 
 /// 拼接 `{endpoint}/{path}`；endpoint 末尾有没有 `/` 都行
@@ -1103,5 +1124,16 @@ mod tests {
             "1girl, solo, smile"
         );
         assert_eq!(pick_tag_line("no\ncommas"), "no\ncommas");
+    }
+
+    #[test]
+    fn request_timeout_zero_disables_read_timeout() {
+        assert_eq!(read_timeout_from_sec(-1), None);
+        assert_eq!(read_timeout_from_sec(0), None);
+        assert_eq!(read_timeout_from_sec(300), Some(Duration::from_secs(300)));
+        assert_eq!(read_timeout_from_sec(1800), Some(Duration::from_secs(1800)));
+        assert!(llm_http_client_with_timeout(-1).is_ok());
+        assert!(llm_http_client_with_timeout(0).is_ok());
+        assert!(llm_http_client_with_timeout(900).is_ok());
     }
 }

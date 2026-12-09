@@ -31,6 +31,7 @@ import './assets/fonts/inter.css';
 import './styles/global.css';
 import { TaskProvider } from './components/TaskContext';
 import { PAGES, persistentPages, routePages } from './appRegistry';
+import { recordToolUsage } from './utils/toolUsage';
 
 // 路由路径 → 页面组件。页面清单本身在 appRegistry.ts（单一事实来源），
 // 这里只做组件绑定；注册表里有路径但此处缺组件会在启动时立刻报错。
@@ -74,10 +75,15 @@ function AppContent() {
   const visitedRef = useRef<Set<string>>(new Set());
   const prevPathRef = useRef(currentPath);
   const directionRef = useRef<'down' | 'up'>('down');
+  const lastTrackedPathRef = useRef<string | null>(null);
   const mainRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
+    if (lastTrackedPathRef.current !== currentPath) {
+      lastTrackedPathRef.current = currentPath;
+      recordToolUsage(currentPath);
+    }
   }, [currentPath]);
 
   if (prevPathRef.current !== currentPath) {

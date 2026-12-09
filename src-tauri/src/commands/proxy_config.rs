@@ -160,17 +160,23 @@ pub fn build_http_client() -> reqwest::ClientBuilder {
     apply_proxy(reqwest::Client::builder().user_agent(USER_AGENT), &cfg)
 }
 
+/// LLM 请求默认读超时（秒）
+pub const DEFAULT_LLM_READ_TIMEOUT_SEC: u64 = 300;
+
 /// 构建带代理的 reqwest Client（LLM 专用：仅当 llm_proxy 开启时使用代理）
 ///
-/// 必须设置超时：reqwest 默认无限等待，网关/代理接受连接后不回包时
-/// 请求会永久挂起，并发为 1 时整条打标/精修管线就此停摆。
-/// read_timeout 取 300s 是因为非流式 LLM 请求在服务端生成完之前不回首字节。
-pub fn build_http_client_for_llm() -> reqwest::ClientBuilder {
+/// 默认设置 300s 读超时：非流式 LLM 请求在服务端生成完之前不回首字节。
+/// `read_timeout` 为 None 时不设读超时（供本地慢速模型手动配置为 0 时使用），仍保留连接超时。
+pub fn build_http_client_for_llm_with_timeout(
+    read_timeout: Option<std::time::Duration>,
+) -> reqwest::ClientBuilder {
     let cfg = load_proxy_config_internal();
-    let builder = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(300));
+        .connect_timeout(std::time::Duration::from_secs(20));
+    if let Some(timeout) = read_timeout {
+        builder = builder.read_timeout(timeout);
+    }
     if cfg.llm_proxy {
         apply_proxy(builder, &cfg)
     } else {

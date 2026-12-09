@@ -133,7 +133,6 @@ const zhCN = {
   home: {
     tagline: '让训练数据准备更轻松',
     updatePill: '发现新版本 v{{version}}',
-    itemsCount: '{{count}} 项',
     preprocessDesc: '美学评分、裁切、缩放、分辨率筛选与格式转换',
     datasetDesc: 'WD / CL / LLM / GBC 自动打标与可视化标签管理',
     advancedDesc: '标签优化、分桶预览、超分、聚类、去重与配平',
@@ -323,6 +322,7 @@ const zhCN = {
     pngDesc: '无损压缩，支持透明通道',
     jpegDesc: '同 JPG，有损压缩',
     webpDesc: '现代格式，体积更小',
+    avifDesc: '新一代高压缩格式，支持透明通道',
   },
 
   // ═══════════════ 透明通道 ═══════════════
@@ -858,6 +858,8 @@ const zhCN = {
     temperature: '温度',
     shortReplyThreshold: '截断警告阈值',
     shortReplyThresholdTip: '回复低于此字/词数时警告；中文按字，英文按词',
+    requestTimeout: '请求超时（秒）',
+    requestTimeoutTip: '单次 VLM 请求的等待上限（秒），默认 300，填 -1 或 0 表示不限超时',
     interval: '请求间隔（秒）',
     intervalTip: '-1 表示无间隔',
     concurrencyTip: '同时处理的文件数',
@@ -1112,6 +1114,7 @@ const zhCN = {
     monitorInterval: '检测间隔',
     experimental: '实验性功能',
     hybridTaggerToggle: '辅助打标',
+    gbcGpuAccelToggle: 'GBC GPU 加速',
     monitorSec: '{{n}} 秒',
     monitorOff: '关闭',
     // 代理补充
@@ -1159,6 +1162,7 @@ const zhCN = {
     proxyLlmDesc: '允许 VLM 接口走代理',
     resetConfirmMsg: '重置工具箱当前使用的Python环境',
     hybridTaggerToggleDesc: '测试版功能：先使用本地模型生成标签，再由 VLM 对照图片进行二次确认与调优。',
+    gbcGpuAccelToggleDesc: '在 NVIDIA CUDA 显卡上启用 TF32、SAM 3 半精度（BF16/FP16）及 Windows Triton 算子加速。默认关闭以优先保证兼容性，开启后若出现异常可随时关闭。',
     monitorRealtime: '实时',
     monitorFast: '较快',
     monitorDefault: '默认',

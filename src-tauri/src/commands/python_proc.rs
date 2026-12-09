@@ -298,8 +298,10 @@ fn is_runtime_noise(line: &str) -> bool {
         return true;
     }
     if (line.contains("redirects.py:") && line.contains("NOTE: Redirects are currently not supported in"))
-        || line.starts_with("[transformers] The `use_fast` parameter is deprecated")
+        || (line.starts_with("[transformers] ") && line.contains("is deprecated"))
         || line.starts_with("Loading weights:")
+        || line.contains("triton not found; flop counting will not work")
+        || line.contains("Set TORCHDYNAMO_VERBOSE=1")
     {
         return true;
     }
@@ -2623,6 +2625,9 @@ mod stderr_warning_tests {
             "/env/lib/python3.12/site-packages/umap/umap_.py:1952: UserWarning: n_jobs".to_string();
         runtime_only("W1107 redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.".into());
         runtime_only("[transformers] The `use_fast` parameter is deprecated".into());
+        runtime_only("[transformers] `memory_attention_rope_theta` is deprecated and will be removed in v5.0.".into());
+        runtime_only("W1205 16:35:06.007000 13368 Lib\\site-packages\\torch\\utils\\flop_counter.py:29] triton not found; flop counting will not work for triton kernels".into());
+        runtime_only("Set TORCHDYNAMO_VERBOSE=1 for the internal stack trace".into());
         runtime_only("Loading weights: 100%| 418/418".into());
         runtime_only(runtime_noise.clone());
         runtime_only(library_noise.clone());

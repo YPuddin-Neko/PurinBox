@@ -126,7 +126,6 @@ const en = {
   home: {
     tagline: 'Make training dataset preparation effortless',
     updatePill: 'New version v{{version}}',
-    itemsCount: '{{count}} tools',
     preprocessDesc: 'Aesthetic scoring, crop, resize, resolution filter & format conversion',
     datasetDesc: 'WD / CL / LLM / GBC auto-tagging and visual tag management',
     advancedDesc: 'Tag optimize, bucket preview, upscale, clustering, dedup & balancing',
@@ -309,6 +308,7 @@ const en = {
     pngDesc: 'Lossless compression, supports transparency',
     jpegDesc: 'Same as JPG, lossy compression',
     webpDesc: 'Modern format, even smaller',
+    avifDesc: 'Next-gen high-compression format with transparency',
   },
 
   alphaConvert: {
@@ -828,6 +828,8 @@ const en = {
     temperature: 'Temperature',
     shortReplyThreshold: 'Truncation warning threshold',
     shortReplyThresholdTip: 'Warn below this length; count Chinese characters and English words',
+    requestTimeout: 'Request Timeout (s)',
+    requestTimeoutTip: 'Max wait per VLM request in seconds (default 300, -1 or 0 for unlimited)',
     interval: 'Interval (s)',
     intervalTip: '-1 means no interval',
     concurrencyTip: 'Files processed simultaneously',
@@ -1069,6 +1071,7 @@ const en = {
     monitorInterval: 'Polling Interval',
     experimental: 'Experimental Features',
     hybridTaggerToggle: 'Assisted Tagging',
+    gbcGpuAccelToggle: 'GBC GPU Acceleration',
     monitorSec: '{{n}}s',
     monitorOff: 'Off',
     proxyUserOptional: 'Username (optional)',
@@ -1108,6 +1111,7 @@ const en = {
     proxyLlmDesc: 'Route VLM API through proxy',
     resetConfirmMsg: 'Reset the Python environment used by the toolbox',
     hybridTaggerToggleDesc: 'Beta feature: generate tags with a local model, then use an VLM to review and refine them against the image.',
+    gbcGpuAccelToggleDesc: 'Enable TF32, SAM 3 half precision (BF16/FP16), and Windows Triton kernels on NVIDIA CUDA GPUs. Disabled by default for compatibility; turn off if issues occur.',
     monitorRealtime: 'Realtime',
     monitorFast: 'Fast',
     monitorDefault: 'Default',

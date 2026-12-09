@@ -31,6 +31,9 @@ pub struct TagSortOptions {
     /// Top P 采样参数（0~1，为 0 或负数时不发送）
     #[serde(default)]
     pub top_p: f64,
+    /// 单次请求读超时（秒），默认 300，0 表示不限超时
+    #[serde(default = "llm_client::default_request_timeout_sec")]
+    pub request_timeout_sec: i32,
 }
 
 #[tauri::command]
@@ -91,7 +94,7 @@ pub async fn start_tag_sorting(
     let _busy = super::BusyGuard::acquire(&SORT_RUNNING, "标签排序")?;
 
     TAG_SORT_CANCELLED.store(false, Ordering::SeqCst);
-    let client = llm_client::llm_http_client()?;
+    let client = llm_client::llm_http_client_with_timeout(options.request_timeout_sec)?;
     sort_dataset(&app, options, client).await
 }
 
@@ -332,6 +335,7 @@ mod e2e_tests {
             request_interval_ms: -1,
             concurrency: 1,
             top_p: 0.0,
+            request_timeout_sec: llm_client::DEFAULT_REQUEST_TIMEOUT_SEC,
         }
     }
 

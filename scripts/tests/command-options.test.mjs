@@ -132,6 +132,10 @@ test('VLM tagging uses the page defaults, omits top_p unless set, and fills prom
   for (const [value, expected] of [[1, 1], [250, 250], [500, 500], [0, 1], [501, 500], [NaN, 100]]) {
     assert.equal(api.buildLlmTaggerOptions(io, llmApi, { short_reply_threshold: value }).short_reply_threshold, expected);
   }
+  assert.equal(options.request_timeout_sec, 300);
+  for (const [value, expected] of [[-1, -1], [0, 0], [600, 600], [999999, 86400], [-10, -1], [NaN, 300]]) {
+    assert.equal(api.buildLlmTaggerOptions(io, llmApi, { request_timeout_sec: value }).request_timeout_sec, expected);
+  }
 });
 
 test('rename only sends a seed when shuffling', () => {

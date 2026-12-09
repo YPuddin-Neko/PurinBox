@@ -13,6 +13,9 @@ interface AppSettingsContextType {
   /** 实验性功能：辅助打标是否显示在图片打标标签页中 */
   hybridTaggerEnabled: boolean;
   setHybridTaggerEnabled: (on: boolean) => void;
+  /** 实验性功能：GBC 本地模型的 CUDA GPU 加速（TF32 / BF16 / Windows Triton） */
+  gbcGpuAccelEnabled: boolean;
+  setGbcGpuAccelEnabled: (on: boolean) => void;
   /** 共享版本更新检测结果（侧边栏、首页、设置页同步展示） */
   updateInfo: UpdateCheckResult | null;
   setUpdateInfo: (info: UpdateCheckResult | null) => void;
@@ -23,6 +26,7 @@ const AppSettingsContext = createContext<AppSettingsContextType>({
   monitorInterval: 0, setMonitorInterval: () => {},
   cycleThemeWithRipple: () => {},
   hybridTaggerEnabled: false, setHybridTaggerEnabled: () => {},
+  gbcGpuAccelEnabled: false, setGbcGpuAccelEnabled: () => {},
   updateInfo: null, setUpdateInfo: () => {},
 });
 
@@ -43,6 +47,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // 实验性功能开关：默认关闭（测试版功能按需启用）
   const [hybridTaggerEnabled, setHybridTaggerEnabledRaw] = useState<boolean>(() => {
     return localStorage.getItem('hybrid_tagger_enabled') === '1';
+  });
+
+  const [gbcGpuAccelEnabled, setGbcGpuAccelEnabledRaw] = useState<boolean>(() => {
+    return localStorage.getItem('gbc_gpu_accel_enabled') === '1';
   });
 
   const [systemDark, setSystemDark] = useState(
@@ -73,6 +81,11 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const setHybridTaggerEnabled = (on: boolean) => {
     setHybridTaggerEnabledRaw(on);
     localStorage.setItem('hybrid_tagger_enabled', on ? '1' : '0');
+  };
+
+  const setGbcGpuAccelEnabled = (on: boolean) => {
+    setGbcGpuAccelEnabledRaw(on);
+    localStorage.setItem('gbc_gpu_accel_enabled', on ? '1' : '0');
   };
 
   const resolved = mode === 'system' ? (systemDark ? 'dark' : 'light') : mode;
@@ -134,6 +147,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       cycleThemeWithRipple,
       hybridTaggerEnabled,
       setHybridTaggerEnabled,
+      gbcGpuAccelEnabled,
+      setGbcGpuAccelEnabled,
       updateInfo,
       setUpdateInfo,
     }}>

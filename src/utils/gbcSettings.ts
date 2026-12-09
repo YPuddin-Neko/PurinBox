@@ -5,6 +5,7 @@ export interface GbcOptions {
   device: string;
   content_type: string;
   save_graph?: boolean;
+  gpu_accel?: boolean;
   caption_prompt: string;
   max_nodes: number;
   max_depth: number;

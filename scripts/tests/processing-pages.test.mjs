@@ -79,6 +79,7 @@ await build({
     import TagManagerPage from './src/pages/TagManagerPage';
     import TagSortPage from './src/pages/TagSortPage';
     import DatasetBalancerPage from './src/pages/DatasetBalancerPage';
+    export { recordToolUsage, getQuickTools, loadToolUsage, TOOL_USAGE_STORAGE_KEY } from './src/utils/toolUsage';
     export const locales = { 'zh-CN': zhCN, en, ja };
     export const setLanguage = lng => i18n.changeLanguage(lng);
     const render = node => renderToStaticMarkup(node);
@@ -123,7 +124,7 @@ test('all page entry points render in every supported language', async () => {
 test('settings retain operational descriptions and the outlined proxy controls', async () => {
   const keys = [
     'monitorRealtime', 'monitorFast', 'monitorDefault', 'monitorSave', 'monitorLow', 'monitorNone',
-    'hybridTaggerToggleDesc', 'proxyLlmDesc', 'proxyDesc', 'proxyNoAuthHint',
+    'hybridTaggerToggleDesc', 'gbcGpuAccelToggleDesc', 'proxyLlmDesc', 'proxyDesc', 'proxyNoAuthHint',
     'huggingFaceDesc', 'enableTranslationDesc', 'targetLanguageDesc', 'tagDatabaseDesc', 'deployPythonDesc',
   ];
   try {
@@ -240,6 +241,22 @@ test('both tagging tabs restore the warning slider below Top P within 1-500', ()
         assert.match(html, /截断警告阈值/);
       }
     }
+    for (const [saved, expected] of [[null, 300], ['-1', -1], ['0', 0], ['900', 900], ['999999', 86400], ['-5', 300], ['bad', 300]]) {
+      globalThis.localStorage = {
+        getItem: key => key === 'hybrid_tagger_settings_v1' ? JSON.stringify({ requestTimeoutSec: saved })
+          : key === 'llm_tagger_request_timeout_sec' ? saved : null,
+        setItem: () => {},
+      };
+      for (const page of ['HybridTaggerTab', 'LlmTaggerTab']) {
+        const html = lib.page(page);
+        const input = html.match(/<input\b[^>]*\bid="[^"]+-request-timeout"[^>]*>/)?.[0];
+        assert.ok(input, page);
+        for (const attribute of ['type="number"', 'min="-1"', 'max="86400"', `value="${expected}"`]) {
+          assert.ok(input.includes(attribute), `${page}: ${attribute}`);
+        }
+        assert.match(html, /请求超时（秒）/);
+      }
+    }
   } finally {
     globalThis.localStorage = storage;
   }
@@ -263,7 +280,10 @@ test('filter action cards stack vertically and the option groups use the compact
   assert.equal(count(filter, /class="ui-choice ui-choice-inline (is-selected )?is-column( is-danger)?"/g), 2);
   assert.equal(count(filter, /class="ui-choice ui-choice-inline (is-selected )?is-compact"/g), 4);
   assert.equal(count(lib.page('FileKeeperPage'), /class="ui-choice ui-choice-inline (is-selected )?is-compact"/g), 7);
-  assert.equal(count(lib.page('FormatConvertPage'), /class="ui-choice ui-choice-inline (is-selected )?is-compact"/g), 5);
+  const formatConvert = lib.page('FormatConvertPage');
+  assert.equal(count(formatConvert, /class="ui-choice ui-choice-inline (is-selected )?is-compact"/g), 6);
+  assert.match(formatConvert, /\.avif/);
+  assert.match(formatConvert, />AVIF</);
   // 其余页面的选项卡片保持常规尺寸
   assert.doesNotMatch(lib.page('FlipPage'), /is-compact/);
   assert.doesNotMatch(lib.page('ScalePage'), /is-compact/);
@@ -340,4 +360,44 @@ test('result pages use the shared panels, chips and path inputs', () => {
   assert.match(metadata, /<input id="[^"]+" class="form-input" placeholder="[^"]+" readOnly="" value=""\/>/);
   assert.equal(count(lib.page('BucketPreviewPage'), /class="ui-path-row"/g), 1);
   assert.equal(count(lib.page('ResolutionAnalyzePage'), /class="ui-path-row"/g), 1);
+});
+
+test('HomePage omits domain item count badges and ranks quick tools by actual usage', () => {
+  const storage = globalThis.localStorage;
+  const store = new Map();
+  try {
+    globalThis.localStorage = {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, value),
+    };
+    const freshHome = lib.page('HomePage');
+    assert.doesNotMatch(freshHome, /home-domain-count/);
+    assert.doesNotMatch(freshHome, /\d+\s*项/);
+    assert.deepEqual(
+      lib.getQuickTools().map(p => p.path),
+      ['/crop', '/scale', '/resolution-analyze', '/bucket-preview', '/image-dedup', '/dataset-balancer'],
+    );
+
+    // 首页和设置页不计入统计
+    assert.equal(lib.recordToolUsage('/', 100), null);
+    assert.equal(lib.recordToolUsage('/settings', 101), null);
+    // 按使用次数降序，同次数按最近使用时间降序，其余用默认项补足 6 项
+    lib.recordToolUsage('/format-convert', 100);
+    lib.recordToolUsage('/format-convert', 200);
+    lib.recordToolUsage('/tagger', 300);
+    lib.recordToolUsage('/tagger', 400);
+    lib.recordToolUsage('/tagger', 500);
+    lib.recordToolUsage('/upscale', 600);
+    lib.recordToolUsage('/sd-metadata', 700);
+    assert.deepEqual(
+      lib.getQuickTools().map(p => p.path),
+      ['/tagger', '/format-convert', '/sd-metadata', '/upscale', '/crop', '/scale'],
+    );
+
+    const rankedHome = lib.page('HomePage');
+    const labels = [...rankedHome.matchAll(/<div class="home-quick-label">([^<]+)<\/div>/g)].map(m => m[1]);
+    assert.deepEqual(labels, ['图片打标', '图片格式转换', '图片元数据', '图片超分', '图片裁切', '图片缩放']);
+  } finally {
+    globalThis.localStorage = storage;
+  }
 });

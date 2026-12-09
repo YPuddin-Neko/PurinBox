@@ -128,4 +128,55 @@ class SetupTests(unittest.TestCase):
         self.assertGreater(events[0]['speed_mbps'], 0)
         self.assertEqual(terminal.getvalue(), '')
 
+    def test_triton_windows_spec_matches_pytorch_minor_versions(self):
+        self.assertEqual(setup.triton_windows_spec('2.4.1+cu124'), 'triton-windows>=3.1,<3.2')
+        self.assertEqual(setup.triton_windows_spec('2.5.1+cu124'), 'triton-windows>=3.1,<3.2')
+        self.assertEqual(setup.triton_windows_spec('2.6.0+cu126'), 'triton-windows>=3.2,<3.3')
+        self.assertEqual(setup.triton_windows_spec('2.7.1+cu128'), 'triton-windows>=3.3,<3.4')
+        self.assertEqual(setup.triton_windows_spec('2.8.0+cu128'), 'triton-windows>=3.4,<3.5')
+        self.assertEqual(setup.triton_windows_spec('2.9.1+cu128'), 'triton-windows>=3.5,<3.6')
+        self.assertEqual(setup.triton_windows_spec('2.10.0+cu128'), 'triton-windows>=3.6,<3.7')
+        self.assertIsNone(setup.triton_windows_spec(''))
+        self.assertIsNone(setup.triton_windows_spec('3.0.0'))
+
+    def test_windows_triton_installs_once_per_torch_version_and_is_best_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / 'Scripts' / 'python.exe'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            missing_triton = Mock(returncode=1)
+            torch_probe = Mock(returncode=0, stdout='2.7.1+cu128\n')
+            with patch.object(setup.subprocess, 'run', side_effect=[missing_triton, torch_probe]), \
+                 patch.object(setup, 'run') as run, patch('sys.stdout', io.StringIO()):
+                setup.ensure_windows_triton(root, python)
+                run.assert_called_once_with([str(python), '-m', 'pip', 'install', '--only-binary=:all:', 'triton-windows>=3.3,<3.4'])
+            # Same torch version is not retried endlessly if offline or unsupported.
+            with patch.object(setup.subprocess, 'run', side_effect=[missing_triton, torch_probe]), \
+                 patch.object(setup, 'run') as run, patch('sys.stdout', io.StringIO()):
+                setup.ensure_windows_triton(root, python)
+                run.assert_not_called()
+            # Upgraded torch version triggers a fresh best-effort install and failure never raises.
+            upgraded_probe = Mock(returncode=0, stdout='2.8.0+cu128\n')
+            with patch.object(setup.subprocess, 'run', side_effect=[missing_triton, upgraded_probe]), \
+                 patch.object(setup, 'run', side_effect=RuntimeError('offline')) as run, patch('sys.stdout', io.StringIO()):
+                setup.ensure_windows_triton(root, python)
+                run.assert_called_once_with([str(python), '-m', 'pip', 'install', '--only-binary=:all:', 'triton-windows>=3.4,<3.5'])
+
+    def test_prepare_only_installs_windows_triton_when_gpu_accel_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / 'Scripts' / 'python.exe'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            cuda_ok = Mock(returncode=0)
+            with patch.object(setup.sys, 'platform', 'win32'), \
+                 patch.object(setup, 'environment_ready', return_value=True), \
+                 patch.object(setup.subprocess, 'run', return_value=cuda_ok), \
+                 patch.object(setup, 'ensure_windows_triton') as ensure:
+                setup.prepare(root, 'cuda', gpu_accel=False)
+                ensure.assert_not_called()
+                setup.prepare(root, 'cuda', gpu_accel=True)
+                ensure.assert_called_once_with(root, python)
+
 if __name__ == '__main__': unittest.main()

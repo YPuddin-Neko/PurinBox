@@ -18,8 +18,22 @@ use std::{
 };
 
 const EVENT: &str = "llm-tagger-progress";
+const DEFAULT_GBC_SESSION_TIMEOUT_SEC: u64 = 900;
+const UNLIMITED_GBC_SESSION_TIMEOUT_SEC: u64 = 86_400;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static PROCESS: Mutex<Option<u32>> = Mutex::new(None);
+
+fn session_timeout(request_timeout_sec: i32) -> Duration {
+    if request_timeout_sec <= 0 {
+        Duration::from_secs(UNLIMITED_GBC_SESSION_TIMEOUT_SEC)
+    } else {
+        Duration::from_secs(
+            (request_timeout_sec as u64)
+                .saturating_mul(2)
+                .max(DEFAULT_GBC_SESSION_TIMEOUT_SEC),
+        )
+    }
+}
 
 fn wait_for_engine(
     session: &mut PythonSession<'_>, init: &serde_json::Value, limit: Duration,
@@ -64,6 +78,8 @@ pub struct GbcSettings {
     pub content_type: String,
     #[serde(default)]
     pub save_graph: bool,
+    #[serde(default)]
+    pub gpu_accel: bool,
     pub caption_prompt: String,
     pub max_nodes: u32,
     pub max_depth: u32,
@@ -147,7 +163,7 @@ pub fn run<R: tauri::Runtime>(
         PythonCommand::new(python).arg(script),
         &PROCESS,
         &LLM_CANCELLED,
-        python_proc::stderr_warnings(&app, EVENT, StderrNoise::Runtime, None),
+        python_proc::stderr_warnings(&app, EVENT, StderrNoise::RuntimeAndLibraries, None),
     )
     .map_err(|e| e.to_string())?;
     let mut init = serde_json::to_value(&options).map_err(|e| e.to_string())?;
@@ -176,6 +192,7 @@ pub fn run<R: tauri::Runtime>(
     }
     wait_for_engine(&mut session, &init, python_proc::PYTHON_SILENCE_LIMIT,
         |msg| ProgressEvent::python_log(msg, 0, outcome.total).emit(&app, EVENT))?;
+    let recv_timeout = session_timeout(options.request_timeout_sec);
     for (index, path) in files.iter().enumerate() {
         if LLM_CANCELLED.load(Ordering::SeqCst) {
             break;
@@ -191,7 +208,7 @@ pub fn run<R: tauri::Runtime>(
         let result = (|| -> Result<bool, String> {
             session.send(&serde_json::json!({"cmd":"process", "path":path, "existing_path":if options.skip_existing && existing.contains(&output) {Some(&output)} else {None}})).map_err(|e| e.to_string())?;
             loop {
-                let msg = session.recv(Duration::from_secs(900)).map_err(|e| e.to_string())?;
+                let msg = session.recv(recv_timeout).map_err(|e| e.to_string())?;
                 match msg["type"].as_str() {
                     Some("skip") => return Ok(true),
                     Some("error") => {
@@ -298,6 +315,7 @@ pub(crate) struct Analyzer {
     cancel: &'static AtomicBool,
     log: Box<dyn FnMut(&serde_json::Value) + Send>,
     save_graph: bool,
+    timeout: Duration,
     _busy: crate::commands::BusyGuard,
 }
 
@@ -348,17 +366,17 @@ impl Analyzer {
     ) -> Result<Self, String> {
         let mut init = serde_json::to_value(options).map_err(|e| e.to_string())?;
         init["cache_only"] = cache_only.into();
-        Self::from_options(app, init, options.gbc.as_ref().ok_or("缺少 GBC 配置")?, cancel, "tag-refine-progress", &REFINE_PROCESS, 1)
+        Self::from_options(app, init, options.gbc.as_ref().ok_or("缺少 GBC 配置")?, cancel, "tag-refine-progress", &REFINE_PROCESS, 1, session_timeout(options.request_timeout_sec))
     }
 
     pub(crate) fn start_llm<R: tauri::Runtime>(app: &tauri::AppHandle<R>, options: &LlmTaggerOptions, cache_only: bool) -> Result<Self, String> {
         let caption_requests = if options.refine_existing { 1 } else { 2 };
         let mut init = serde_json::to_value(options).map_err(|e| e.to_string())?;
         init["cache_only"] = cache_only.into();
-        Self::from_options(app, init, options.gbc.as_ref().ok_or("缺少 GBC 配置")?, &LLM_CANCELLED, options.event(), &PROCESS, caption_requests)
+        Self::from_options(app, init, options.gbc.as_ref().ok_or("缺少 GBC 配置")?, &LLM_CANCELLED, options.event(), &PROCESS, caption_requests, session_timeout(options.request_timeout_sec))
     }
 
-    fn from_options<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut init: serde_json::Value, settings: &GbcSettings, cancel: &'static AtomicBool, event: &'static str, process: &'static Mutex<Option<u32>>, caption_requests: u32) -> Result<Self, String> {
+    fn from_options<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut init: serde_json::Value, settings: &GbcSettings, cancel: &'static AtomicBool, event: &'static str, process: &'static Mutex<Option<u32>>, caption_requests: u32, timeout: Duration) -> Result<Self, String> {
         let busy = crate::commands::BusyGuard::acquire_enforced(&BUSY, "GBC")?;
         if cancel.load(Ordering::SeqCst) {
             return Err("已取消".into());
@@ -373,6 +391,7 @@ impl Analyzer {
                 cancel,
                 log: Box::new(|_| {}),
                 save_graph: settings.save_graph,
+                timeout,
                 _busy: busy,
             });
         }
@@ -390,12 +409,12 @@ impl Analyzer {
         let mut session = PythonSession::start(
             PythonCommand::new(python).arg(python_proc::find_script("gbc_worker.py")?),
             process, cancel,
-            python_proc::stderr_warnings(app, event, StderrNoise::Runtime, None),
+            python_proc::stderr_warnings(app, event, StderrNoise::RuntimeAndLibraries, None),
         ).map_err(|e| e.to_string())?;
         wait_for_engine(&mut session, &init, python_proc::PYTHON_SILENCE_LIMIT,
             |msg| ProgressEvent::python_log(msg, 0, 0).emit(app, event))?;
         let app = app.clone();
-        Ok(Self { session: Some(session), cancel, log: Box::new(move |msg| ProgressEvent::python_log(msg, 0, 0).emit(&app, event)), save_graph: settings.save_graph, _busy: busy })
+        Ok(Self { session: Some(session), cancel, log: Box::new(move |msg| ProgressEvent::python_log(msg, 0, 0).emit(&app, event)), save_graph: settings.save_graph, timeout, _busy: busy })
     }
 
     pub(crate) fn into_shared(self) -> SharedAnalyzer {
@@ -413,6 +432,7 @@ impl Analyzer {
             cancel: self.cancel,
             log: self.log,
             save_graph: self.save_graph,
+            timeout: self.timeout,
             _busy: self._busy,
         };
         let worker = std::thread::spawn(move || worker_state.serve(receiver));
@@ -450,8 +470,8 @@ impl Analyzer {
                 }
                 let msg = match session.recv(Duration::from_millis(50)) {
                     Ok(msg) => { last_activity = std::time::Instant::now(); msg },
-                    Err(SessionError::TimedOut(_)) if last_activity.elapsed() < Duration::from_secs(900) => continue,
-                    Err(SessionError::TimedOut(_)) => return Err(SessionError::TimedOut(Duration::from_secs(900)).to_string()),
+                    Err(SessionError::TimedOut(_)) if last_activity.elapsed() < self.timeout => continue,
+                    Err(SessionError::TimedOut(_)) => return Err(SessionError::TimedOut(self.timeout).to_string()),
                     Err(error) => return Err(error.to_string()),
                 };
                 if self.cancel.load(Ordering::SeqCst) { return Err("已取消".into()); }
@@ -604,6 +624,9 @@ fn prepare_environment<R: tauri::Runtime>(app: &tauri::AppHandle<R>, settings: &
     };
     if cancel.load(Ordering::SeqCst) { return Err("已取消".into()); }
     let mut command = PythonCommand::new(base).arg(python_proc::find_script("gbc_setup.py")?).arg("--env").arg(&target).arg("--device").arg(&ready.device);
+    if ready.gpu_accel {
+        command = command.arg("--gpu-accel");
+    }
     let models = root.join("models/gbc");
     let detector = model_path(&models, &ready.detector_path, "owlv2-base-patch16-ensemble");
     let embedder = model_path(&models, &ready.embedder_path, "all-MiniLM-L6-v2");
@@ -617,7 +640,7 @@ fn prepare_environment<R: tauri::Runtime>(app: &tauri::AppHandle<R>, settings: &
     let token = crate::commands::huggingface_config::load_huggingface_token_internal();
     if !token.is_empty() { command = command.env("HF_TOKEN", token); }
     let exit = python_proc::run_json_lines_script_with(command, None, process, cancel,
-        python_proc::stderr_warnings(app, event, StderrNoise::Runtime, None),
+        python_proc::stderr_warnings(app, event, StderrNoise::RuntimeAndLibraries, None),
         |message| forward_setup_message(app, event, &message));
     // 取消或子进程失败也要移除安装进度，错误由当前任务统一收尾。
     let _ = app.emit("python-env-download", DownloadProgress::done(""));
@@ -696,7 +719,7 @@ for line in sys.stdin:
             let mut session = PythonSession::start(PythonCommand::new(&python).arg(&script), &SLOT, &CANCEL, |_| {}).unwrap();
             session.send(&json!({})).unwrap();
             session.wait_ready(Duration::from_secs(5), |_| {}).unwrap();
-            let analyzer = Analyzer { session: Some(session), cancel: &CANCEL, log: Box::new(|_| {}), save_graph: false, _busy: busy }.into_shared();
+            let analyzer = Analyzer { session: Some(session), cancel: &CANCEL, log: Box::new(|_| {}), save_graph: false, timeout: Duration::from_secs(900), _busy: busy }.into_shared();
             let results = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(analyzer.analyze("first.png".into()), analyzer.analyze("second.png".into()))
             }).await;
@@ -763,6 +786,7 @@ for line in sys.stdin:
         let app = tauri::test::mock_app();
         let settings = GbcSettings {
             save_graph: false,
+            gpu_accel: false,
             python_path: root.join("missing-python").to_string_lossy().into_owned(),
             detector_path: String::new(), embedder_path: String::new(),
             device: "cpu".into(), content_type: "gbc".into(), caption_prompt: String::new(),
@@ -770,12 +794,12 @@ for line in sys.stdin:
         };
         for cancelled in [false, false, true, false] {
             CANCEL.store(cancelled, Ordering::SeqCst);
-            let error = Analyzer::from_options(app.handle(), json!({}), &settings, &CANCEL, "gbc-test-progress", &SLOT, 1).err().expect("initialization must fail");
+            let error = Analyzer::from_options(app.handle(), json!({}), &settings, &CANCEL, "gbc-test-progress", &SLOT, 1, Duration::from_secs(900)).err().expect("initialization must fail");
             assert_eq!(error, if cancelled { "已取消" } else { "GBC 环境不可用" });
             assert!(!BUSY.load(Ordering::SeqCst));
         }
         let busy = crate::commands::BusyGuard::acquire_enforced(&BUSY, "GBC").unwrap();
-        assert!(Analyzer::from_options(app.handle(), json!({}), &settings, &CANCEL, "gbc-test-progress", &SLOT, 1).is_err());
+        assert!(Analyzer::from_options(app.handle(), json!({}), &settings, &CANCEL, "gbc-test-progress", &SLOT, 1, Duration::from_secs(900)).is_err());
         assert!(BUSY.load(Ordering::SeqCst));
         drop(busy);
         assert!(!BUSY.load(Ordering::SeqCst));
@@ -805,6 +829,7 @@ for line in sys.stdin:
         let app = tauri::test::mock_app();
         let settings = GbcSettings {
             save_graph: false,
+            gpu_accel: false,
             python_path: root.join("missing-python").to_string_lossy().into_owned(),
             detector_path: "missing-detector".into(),
             embedder_path: "missing-embedder".into(),
@@ -823,6 +848,7 @@ for line in sys.stdin:
             "gbc-cache-test-progress",
             &SLOT,
             1,
+            Duration::from_secs(900),
         )
         .expect("cache_only must not require Python or local models")
         .into_shared();
@@ -921,5 +947,13 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
         options.skip_existing = false;
         assert!(run(app.handle().clone(), options).unwrap_err().contains("模型目录"));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), original);
+    }
+
+    #[test]
+    fn gbc_session_timeout_scales_with_request_timeout_and_allows_unlimited() {
+        assert_eq!(session_timeout(300), Duration::from_secs(900));
+        assert_eq!(session_timeout(600), Duration::from_secs(1200));
+        assert_eq!(session_timeout(0), Duration::from_secs(86_400));
+        assert_eq!(session_timeout(-1), Duration::from_secs(86_400));
     }
 }

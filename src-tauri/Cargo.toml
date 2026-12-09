@@ -24,6 +24,8 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 image = "0.25"
+zenavif-parse = "0.6"
+ferri-pdf-avif-decode = "3.0"
 walkdir = "2"
 psd = "0.3"
 tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "macros", "time"] }
@@ -52,6 +54,18 @@ keyring = "3"
 opt-level = 3
 
 [profile.dev.package.psd]
+opt-level = 3
+
+[profile.dev.package.ravif]
+opt-level = 3
+
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.ferri-pdf-rav1d]
+opt-level = 3
+
+[profile.dev.package.yuv]
 opt-level = 3
 
 # Windows: 禁用 WebView2 默认右键菜单需要此依赖

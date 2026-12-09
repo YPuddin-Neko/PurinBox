@@ -126,7 +126,6 @@ const ja = {
   home: {
     tagline: '学習用データセットの準備をもっと手軽に',
     updatePill: '新バージョン v{{version}}',
-    itemsCount: '{{count}} 機能',
     preprocessDesc: '美学スコア、切り抜き、リサイズ、解像度フィルタ、形式変換',
     datasetDesc: 'WD / CL / LLM / GBC 自動タグ付けとビジュアルタグ管理',
     advancedDesc: 'タグ最適化、バケット確認、超解像、クラスタ、重複排除、配分',
@@ -309,6 +308,7 @@ const ja = {
     pngDesc: 'ロスレス圧縮、透明対応',
     jpegDesc: 'JPGと同じ、非可逆圧縮',
     webpDesc: 'モダン形式、さらに小サイズ',
+    avifDesc: '次世代の高圧縮形式、透明対応',
   },
 
   alphaConvert: {
@@ -828,6 +828,8 @@ const ja = {
     temperature: '温度',
     shortReplyThreshold: '途切れ警告のしきい値',
     shortReplyThresholdTip: 'この長さ未満の応答で警告。中国語は文字数、英語は単語数で計算',
+    requestTimeout: 'タイムアウト (秒)',
+    requestTimeoutTip: '1回あたりの VLM リクエスト待機上限（秒）。既定 300、-1 または 0 で無制限',
     interval: '間隔（秒）',
     intervalTip: '-1は間隔なし',
     concurrencyTip: '同時処理ファイル数',
@@ -1069,6 +1071,7 @@ const ja = {
     monitorInterval: '検出間隔',
     experimental: '実験的な機能',
     hybridTaggerToggle: 'アシストタグ付け',
+    gbcGpuAccelToggle: 'GBC GPU アクセラレーション',
     monitorSec: '{{n}}秒',
     monitorOff: 'オフ',
     proxyUserOptional: 'ユーザー名（任意）',
@@ -1108,6 +1111,7 @@ const ja = {
     proxyLlmDesc: 'VLM APIをプロキシ経由にする',
     resetConfirmMsg: 'ツールボックスが使用しているPython環境をリセットする',
     hybridTaggerToggleDesc: 'ベータ版機能：ローカルモデルでタグを生成し、VLM が画像と照合して確認・調整します。',
+    gbcGpuAccelToggleDesc: 'NVIDIA CUDA GPU で TF32、SAM 3 半精度（BF16/FP16）、および Windows 向け Triton カーネルを有効にします。互換性優先のため既定はオフです。不具合がある場合はオフにしてください。',
     monitorRealtime: 'リアルタイム',
     monitorFast: '高速',
     monitorDefault: 'デフォルト',

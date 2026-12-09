@@ -2,14 +2,8 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  Crop,
-  Scaling,
-  BarChart3,
   Tags,
   List,
-  Grid3X3,
-  Copy,
-  Scale,
   Settings,
 } from 'lucide-react';
 import { useAppSettings } from '../components/ThemeProvider';
@@ -18,8 +12,15 @@ import { PurinBrandIcon, DomainArtIcon } from '../components/PurinBrandIcon';
 import useSystemStats, { getUsageColor } from '../hooks/useSystemStats';
 import { packageAppVersion } from '../utils/appVersion';
 import { openExternalUrl } from '../utils/tauriRuntime';
-import { navSections, TASK_ROUTE_MAP } from '../appRegistry';
+import { routeSectionMap, TASK_ROUTE_MAP } from '../appRegistry';
+import { getQuickTools, loadToolUsage, TOOL_USAGE_UPDATED_EVENT } from '../utils/toolUsage';
 import '../styles/home.css';
+
+const SECTION_STYLE = {
+  preprocess: { color: 'var(--dom-pre)', bg: 'var(--dom-pre-bg)' },
+  dataset: { color: 'var(--dom-dat)', bg: 'var(--dom-dat-bg)' },
+  advanced: { color: 'var(--dom-adv)', bg: 'var(--dom-adv-bg)' },
+} as const;
 
 export default function HomePage() {
   const { t } = useTranslation();
@@ -28,16 +29,19 @@ export default function HomePage() {
   const tasks = useTaskList();
   const stats = useSystemStats();
   const [jelly, setJelly] = useState(false);
+  const [toolUsage, setToolUsage] = useState(() => loadToolUsage());
   const jellyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const syncUsage = () => setToolUsage(loadToolUsage());
+    window.addEventListener(TOOL_USAGE_UPDATED_EVENT, syncUsage);
     return () => {
+      window.removeEventListener(TOOL_USAGE_UPDATED_EVENT, syncUsage);
       if (jellyTimerRef.current !== null) window.clearTimeout(jellyTimerRef.current);
     };
   }, []);
 
   const runningTasks = tasks.filter(task => task.status === 'running');
-  const sectionCounts = Object.fromEntries(navSections.map(s => [s.key, s.items.length]));
 
   const triggerJelly = () => {
     if (jellyTimerRef.current !== null) window.clearTimeout(jellyTimerRef.current);
@@ -54,49 +58,40 @@ export default function HomePage() {
   const domains: {
     key: 'preprocess' | 'dataset' | 'advanced';
     title: string;
-    badge: string;
     desc: string;
     path: string;
-    color: string;
-    bg: string;
   }[] = [
     {
       key: 'preprocess',
       title: t('sidebar.sectionPreprocess'),
-      badge: t('home.itemsCount', { count: sectionCounts.preprocess ?? 13 }),
       desc: t('home.preprocessDesc'),
       path: '/crop',
-      color: 'var(--dom-pre)',
-      bg: 'var(--dom-pre-bg)',
     },
     {
       key: 'dataset',
       title: t('sidebar.sectionDataset'),
-      badge: t('home.itemsCount', { count: sectionCounts.dataset ?? 2 }),
       desc: t('home.datasetDesc'),
       path: '/tagger',
-      color: 'var(--dom-dat)',
-      bg: 'var(--dom-dat-bg)',
     },
     {
       key: 'advanced',
       title: t('sidebar.sectionAdvanced'),
-      badge: t('home.itemsCount', { count: sectionCounts.advanced ?? 7 }),
       desc: t('home.advancedDesc'),
       path: '/bucket-preview',
-      color: 'var(--dom-adv)',
-      bg: 'var(--dom-adv-bg)',
     },
   ];
 
-  const quickTools = [
-    { path: '/crop', label: t('sidebar.crop'), section: t('sidebar.sectionPreprocess'), Icon: Crop, color: 'var(--dom-pre)', bg: 'var(--dom-pre-bg)' },
-    { path: '/scale', label: t('sidebar.scale'), section: t('sidebar.sectionPreprocess'), Icon: Scaling, color: 'var(--dom-pre)', bg: 'var(--dom-pre-bg)' },
-    { path: '/resolution-analyze', label: t('sidebar.resolutionAnalyze'), section: t('sidebar.sectionPreprocess'), Icon: BarChart3, color: 'var(--dom-pre)', bg: 'var(--dom-pre-bg)' },
-    { path: '/bucket-preview', label: t('sidebar.bucketPreview'), section: t('sidebar.sectionAdvanced'), Icon: Grid3X3, color: 'var(--dom-adv)', bg: 'var(--dom-adv-bg)' },
-    { path: '/image-dedup', label: t('sidebar.imageDedup'), section: t('sidebar.sectionAdvanced'), Icon: Copy, color: 'var(--dom-adv)', bg: 'var(--dom-adv-bg)' },
-    { path: '/dataset-balancer', label: t('sidebar.datasetBalancer'), section: t('sidebar.sectionAdvanced'), Icon: Scale, color: 'var(--dom-adv)', bg: 'var(--dom-adv-bg)' },
-  ];
+  const quickTools = getQuickTools(toolUsage, 6).map((page) => {
+    const palette = SECTION_STYLE[page.section ?? 'preprocess'];
+    return {
+      path: page.path,
+      label: t(page.i18nKey),
+      section: t(routeSectionMap[page.path] ?? 'sidebar.sectionPreprocess'),
+      Icon: page.icon,
+      color: palette.color,
+      bg: palette.bg,
+    };
+  });
 
   return (
     <div className="page">
@@ -160,9 +155,6 @@ export default function HomePage() {
             >
               <div className="home-domain-top">
                 <DomainArtIcon domain={dom.key} />
-                <span className="home-domain-count" style={{ background: dom.bg, color: dom.color }}>
-                  {dom.badge}
-                </span>
               </div>
               <div>
                 <div className="home-domain-title">{dom.title}</div>

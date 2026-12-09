@@ -40,7 +40,7 @@ const ALPHA_BACKGROUNDS = ['white', 'black'] as const;
 export type AlphaBackground = (typeof ALPHA_BACKGROUNDS)[number];
 
 /** 格式转换的目标格式（jpeg 与 jpg 等价） */
-const CONVERT_FORMATS = ['png', 'jpg', 'jpeg', 'bmp', 'webp'] as const;
+const CONVERT_FORMATS = ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'avif'] as const;
 export type ConvertFormat = (typeof CONVERT_FORMATS)[number];
 
 const FILTER_ACTIONS = ['copy', 'delete'] as const;
@@ -921,6 +921,7 @@ export interface PrepareHybridTagsOptions {
 }
 
 export const SHORT_REPLY_THRESHOLD = { min: 1, max: 500, default: 100 } as const;
+export const REQUEST_TIMEOUT_SEC = { min: -1, max: 86400, default: 300 } as const;
 
 /** tagger/llm_tagger.rs → start_llm_tagging */
 export interface LlmTaggerOptions {
@@ -946,6 +947,8 @@ export interface LlmTaggerOptions {
   request_interval_ms?: number;
   /** 默认 1 */
   concurrency?: number;
+  /** 单次请求读超时（秒），默认 300，≤0（如 -1 或 0）表示不限超时 */
+  request_timeout_sec?: number;
   recursive?: boolean;
   /** 默认 '' */
   image_detail?: ImageDetail;
@@ -971,6 +974,7 @@ export const LLM_TAGGER_DEFAULTS: Readonly<Omit<LlmTaggerSettings, 'system_promp
   json_simplified: false,
   request_interval_ms: -1,
   concurrency: 1,
+  request_timeout_sec: REQUEST_TIMEOUT_SEC.default,
   image_detail: '',
 };
 
@@ -1005,6 +1009,7 @@ export function buildLlmTaggerOptions(
     json_simplified: simplified,
     request_interval_ms: int(settings.request_interval_ms, d.request_interval_ms, -1, Number.MAX_SAFE_INTEGER),
     concurrency: int(settings.concurrency, d.concurrency, 1, U32_MAX),
+    request_timeout_sec: int(settings.request_timeout_sec, d.request_timeout_sec, REQUEST_TIMEOUT_SEC.min, REQUEST_TIMEOUT_SEC.max),
     image_detail: choice(IMAGE_DETAILS, settings.image_detail, d.image_detail),
   };
 }
@@ -1028,6 +1033,8 @@ export interface TagRefineOptions {
   request_interval_ms?: number;
   /** 默认 1 */
   concurrency?: number;
+  /** 单次请求读超时（秒），默认 300，≤0（如 -1 或 0）表示不限超时 */
+  request_timeout_sec?: number;
   recursive?: boolean;
   /** 默认 'txt' */
   file_format?: TagFileFormat;
@@ -1059,6 +1066,8 @@ export interface TagSortOptions {
   concurrency: number;
   /** 默认 0；≤0 时请求里不带 top_p */
   top_p?: number;
+  /** 单次请求读超时（秒），默认 300，≤0（如 -1 或 0）表示不限超时 */
+  request_timeout_sec?: number;
 }
 
 // ── 分桶 ──

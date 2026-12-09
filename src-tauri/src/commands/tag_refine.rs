@@ -43,6 +43,9 @@ pub struct TagRefineOptions {
     pub request_interval_ms: i64,
     #[serde(default = "default_concurrency")]
     pub concurrency: u32,
+    /// 单次请求读超时（秒），默认 300，0 表示不限超时
+    #[serde(default = "llm_client::default_request_timeout_sec")]
+    pub request_timeout_sec: i32,
     #[serde(default)]
     pub recursive: bool,
     /// 标签文件格式: "txt"（默认）| "json"（完整/简化格式自动识别；按 preserve_tags 与回复格式
@@ -150,7 +153,7 @@ pub async fn start_tag_refining(
 
     TAG_REFINE_CANCELLED.store(false, Ordering::SeqCst);
     crate::commands::python_env::clear_pending_cancel(EVENT);
-    let client = llm_client::llm_http_client()?;
+    let client = llm_client::llm_http_client_with_timeout(options.request_timeout_sec)?;
     refine_dataset(&app, options, client).await
 }
 
@@ -1919,6 +1922,7 @@ mod e2e_tests {
             short_reply_threshold: 100,
             request_interval_ms: -1,
             concurrency: 1,
+            request_timeout_sec: llm_client::DEFAULT_REQUEST_TIMEOUT_SEC,
             recursive: false,
             file_format: "txt".into(),
             image_detail: String::new(),

@@ -29,6 +29,16 @@ class Capture:
         pass
 
 
+def vlm_timeout_sec(options, *, for_httpx=False):
+    raw = options.get('request_timeout_sec')
+    if raw is None:
+        return 600.0
+    sec = int(raw)
+    if sec <= 0:
+        return None if for_httpx else 86400.0
+    return float(sec)
+
+
 def make_config(options):
     endpoint = options['api_endpoint'].rstrip('/')
     for suffix in ('/chat/completions', '/responses'):
@@ -43,13 +53,18 @@ def make_config(options):
     if options['top_p'] > 0:
         sampling['top_p'] = options['top_p']
     device = 'cuda:0' if options['device'] == 'cuda' else options['device']
+    detect = {'entry': 'torch', 'model': options['detector_path'], 'devices': [device]}
+    if not options.get('gpu_accel'):
+        detect['dtype'] = 'float32'
+    vlm = {'entry': 'api', 'protocol': 'openai', 'flavour': 'openai',
+           'structured': 'prompt', 'model': options['model_name'],
+           'sampling': sampling, 'endpoints': [endpoint_spec]}
+    if options.get('request_timeout_sec') is not None:
+        vlm['timeout_s'] = vlm_timeout_sec(options)
     return {
         'engines': {
-            'vlm': {'entry': 'api', 'protocol': 'openai', 'flavour': 'openai',
-                    'structured': 'prompt', 'model': options['model_name'],
-                    'sampling': sampling, 'endpoints': [endpoint_spec]},
-            'detect': {'entry': 'torch', 'model': options['detector_path'],
-                       'devices': [device], 'dtype': 'float32'},
+            'vlm': vlm,
+            'detect': detect,
             'embed': {'entry': 'torch', 'model': options['embedder_path'],
                       'devices': [device], 'dtype': 'float32'},
         },
@@ -99,7 +114,7 @@ def render(graph, image, options):
     import time
     if options['request_interval_ms'] > 0:
         time.sleep(options['request_interval_ms'] / 1000)
-    response = httpx.post(endpoint + '/chat/completions', headers={'Authorization':'Bearer ' + options['api_key']}, json=request, timeout=600)
+    response = httpx.post(endpoint + '/chat/completions', headers={'Authorization':'Bearer ' + options['api_key']}, json=request, timeout=vlm_timeout_sec(options, for_httpx=True))
     response.raise_for_status()
     text = response.json()['choices'][0]['message']['content'].strip()
     if not text:
@@ -224,8 +239,54 @@ def worker_thread_error(args):
     threading.__excepthook__(args)
 
 
-def build_analysis_parts(config, strict=False):
+def configure_torch_runtime(config, gpu_accel=False):
+    """Configure CUDA acceleration when enabled; otherwise stay on standard eager FP32."""
+    engines = config.get('engines', {})
+    uses_cuda = any(
+        any(str(d).startswith('cuda') for d in (spec.get('devices') or []))
+        for spec in engines.values()
+        if isinstance(spec, dict)
+    )
+    if not uses_cuda:
+        return
+    import torch
+    if gpu_accel:
+        if hasattr(torch, 'set_float32_matmul_precision'):
+            torch.set_float32_matmul_precision('high')
+        if hasattr(torch.backends, 'cudnn') and hasattr(torch.backends.cudnn, 'allow_tf32'):
+            torch.backends.cudnn.allow_tf32 = True
+    try:
+        from kohakugbc_models.kernels import registry as kernel_registry
+        kernel_registry.load_backends()
+        if not gpu_accel:
+            for backend in ('triton', 'compile'):
+                original_probe = kernel_registry.PROBES.get(backend)
+
+                def make_disabled_probe(prev):
+                    def disabled_probe(device):
+                        if torch.device(device).type == 'cuda':
+                            return 'GBC GPU acceleration disabled'
+                        return prev(device) if prev else None
+                    return disabled_probe
+
+                kernel_registry.register_probe(backend, make_disabled_probe(original_probe))
+        elif 'triton' in kernel_registry.UNAVAILABLE:
+            triton_reason = kernel_registry.UNAVAILABLE['triton']
+            original_probe = kernel_registry.PROBES.get('compile')
+
+            def compile_probe(device):
+                if torch.device(device).type == 'cuda':
+                    return triton_reason
+                return original_probe(device) if original_probe else None
+
+            kernel_registry.register_probe('compile', compile_probe)
+    except Exception:
+        pass
+
+
+def build_analysis_parts(config, strict=False, gpu_accel=False):
     emit(type='log', model_stage=True, message='正在启动 GBC 分析引擎')
+    configure_torch_runtime(config, gpu_accel=gpu_accel)
     from kohakugbc.machine.build import build_parts
     from kohakugbc.nodes import registry
     config = local_model_config(config)
@@ -421,7 +482,7 @@ def parallel_main(options):
             read_commands()
             return
         # Start the command reader only after the local engines own their devices.
-        parts, _ = build_analysis_parts(config, strict=True)
+        parts, _ = build_analysis_parts(config, strict=True, gpu_accel=bool(options.get('gpu_accel')))
         from togeari import SourceItem
         adapter = parts.slots['vlm'].adapter
         # Keep the original bound methods; validators must not call the wrapper recursively.
@@ -462,7 +523,7 @@ def main():
             for name in ('detector_path', 'embedder_path'):
                 if not Path(options[name]).is_dir():
                     raise ValueError('请选择已下载的检测模型和嵌入模型目录')
-            parts, failures = build_analysis_parts(config)
+            parts, failures = build_analysis_parts(config, gpu_accel=bool(options.get('gpu_accel')))
             from togeari import SourceItem
             adapter = parts.slots['vlm'].adapter
             replies = AnalysisReplies(adapter, options, failures)

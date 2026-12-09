@@ -20,9 +20,10 @@ export default function FormatConvertPage() {
     { value: 'jpeg', desc: t('formatConvert.jpegDesc'), color: '#ffa647' },
     { value: 'bmp', desc: t('formatConvert.bmpDesc'), color: '#f87171' },
     { value: 'webp', desc: t('formatConvert.webpDesc'), color: '#60a5fa' },
+    { value: 'avif', desc: t('formatConvert.avifDesc'), color: '#a78bfa' },
   ];
 
-  const sourceFormats = ['PNG', 'JPG', 'JPEG', 'WebP', 'BMP', 'TIFF', 'GIF', 'PSD'];
+  const sourceFormats = ['PNG', 'JPG', 'JPEG', 'WebP', 'AVIF', 'BMP', 'TIFF', 'GIF', 'PSD'];
 
   const [inputPath, setInputPath] = useState('');
   const [outputPath, setOutputPath] = useState('');

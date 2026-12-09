@@ -179,6 +179,8 @@ export default function SettingsPage() {
     setMonitorInterval,
     hybridTaggerEnabled,
     setHybridTaggerEnabled,
+    gbcGpuAccelEnabled,
+    setGbcGpuAccelEnabled,
     updateInfo,
     setUpdateInfo,
   } = useAppSettings();
@@ -553,6 +555,12 @@ export default function SettingsPage() {
                   setEnabled: setHybridTaggerEnabled,
                   title: t('settings.hybridTaggerToggle'),
                   desc: t('settings.hybridTaggerToggleDesc'),
+                },
+                {
+                  enabled: gbcGpuAccelEnabled,
+                  setEnabled: setGbcGpuAccelEnabled,
+                  title: t('settings.gbcGpuAccelToggle'),
+                  desc: t('settings.gbcGpuAccelToggleDesc'),
                 },
               ].map((feature) => (
                 <SwitchRow key={feature.title} label={feature.title} checked={feature.enabled} onChange={feature.setEnabled}

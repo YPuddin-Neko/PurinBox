@@ -290,3 +290,24 @@ test('GBC checkbox reaches the real refine command only for natural-language out
   }
  } finally {globalThis.localStorage=oldStorage;globalThis.window=oldWindow;delete globalThis.hybridFixture;}
 });
+
+test('manual request timeout in HybridTaggerTab persists and reaches start_tag_refining', async () => {
+  const oldStorage = globalThis.localStorage;
+  const oldWindow = globalThis.window;
+  try {
+    globalThis.window = { dispatchEvent() {} };
+    for (const [saved, expected] of [[undefined, 300], ['-1', -1], ['0', 0], ['1200', 1200]]) {
+      const store = new Map([['hybrid_tagger_settings_v1', JSON.stringify({ modelId: 'fixture-local', ...(saved !== undefined ? { requestTimeoutSec: saved } : {}) })]]);
+      globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+      globalThis.hybridFixture = { calls: [] };
+      lib.render();
+      await globalThis.hybridFixture.start();
+      const refining = globalThis.hybridFixture.calls.find(c => c.command === 'start_tag_refining').args.options;
+      assert.equal(refining.request_timeout_sec, expected);
+    }
+  } finally {
+    globalThis.localStorage = oldStorage;
+    globalThis.window = oldWindow;
+    delete globalThis.hybridFixture;
+  }
+});

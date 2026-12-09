@@ -10,7 +10,7 @@ import './ui.css';
  */
 export type PathPickMode = 'folder' | 'folderOrImage';
 
-const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff', 'tif', 'gif', 'psd'];
+const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'tiff', 'tif', 'gif', 'psd'];
 
 type MenuKeyAction = { focus: number } | { close: 'restoreFocus' | 'leave' } | null;
 

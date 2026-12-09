@@ -49,6 +49,9 @@ pub struct LlmTaggerOptions {
     /// 并发线程数
     #[serde(default = "default_concurrency")]
     pub concurrency: u32,
+    /// 单次请求读超时（秒），默认 300，0 表示不限超时
+    #[serde(default = "llm_client::default_request_timeout_sec")]
+    pub request_timeout_sec: i32,
     /// 是否递归扫描子文件夹
     #[serde(default)]
     pub recursive: bool,
@@ -141,7 +144,7 @@ pub async fn start_llm_tagging(
     if options.gbc.as_ref().is_some_and(|g| g.content_type != "caption") {
         return tauri::async_runtime::spawn_blocking(move || super::gbc::run(app, options)).await.map_err(|e| e.to_string())?;
     }
-    let client = llm_client::llm_http_client()?;
+    let client = llm_client::llm_http_client_with_timeout(options.request_timeout_sec)?;
     run_llm_tagging(&app, options, client).await
 }
 

@@ -3,7 +3,7 @@ import Checkbox from './Checkbox';
 import { useEffect, useId, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
-import { Hash } from 'lucide-react';
+import { Clock, Hash } from 'lucide-react';
 import DatasetPathPanel from './DatasetPathPanel';
 import NumberInput from './ui/NumberInput';
 import LlmApiPanel from './LlmApiPanel';
@@ -14,7 +14,10 @@ import ProcessButton from './ProcessButton';
 import ProgressLog from './ProgressLog';
 import { useLlmBatchRun } from '../hooks/useLlmBatchRun';
 import { useGbcOptions, type GbcModels } from '../hooks/useGbcOptions';
-import { buildLlmTaggerOptions, type GbcRefineOptions } from '../api/commandOptions';
+import { REQUEST_TIMEOUT_SEC, buildLlmTaggerOptions, type GbcRefineOptions } from '../api/commandOptions';
+import { storedTimeout } from '../utils/hybridSettings';
+
+const REQUEST_TIMEOUT_KEY = 'gbc_refine_request_timeout_sec';
 
 export default function GbcRefineTab({ gbcModels }: { gbcModels: GbcModels }) {
   const { t } = useTranslation();
@@ -27,6 +30,16 @@ export default function GbcRefineTab({ gbcModels }: { gbcModels: GbcModels }) {
   const [useGpu, setUseGpu] = useState(false);
   const [sampling, setSampling] = useState({ ...LLM_SAMPLING_DEFAULTS });
   const [maxTokens, setMaxTokens] = useState(-1);
+  const [requestTimeoutSec, setRequestTimeoutSec] = useState(() => {
+    try {
+      return storedTimeout(localStorage.getItem(REQUEST_TIMEOUT_KEY), REQUEST_TIMEOUT_SEC.default, REQUEST_TIMEOUT_SEC.max);
+    } catch {
+      return REQUEST_TIMEOUT_SEC.default;
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(REQUEST_TIMEOUT_KEY, String(requestTimeoutSec)); } catch { /* 配额满等，忽略 */ }
+  }, [requestTimeoutSec]);
   const [limits, setLimits] = useGbcAnalysisLimits();
   const gbc = { ...useGbcOptions(useGpu, gbcModels.value), ...limits, save_graph: saveGraph };
   const run = useLlmBatchRun({ event: 'gbc-refine-progress', taskId: 'gbc-refine' });
@@ -35,7 +48,7 @@ export default function GbcRefineTab({ gbcModels }: { gbcModels: GbcModels }) {
       ...buildLlmTaggerOptions({ input_path: path, recursive }, { api_endpoint: run.api.endpoint, api_key: run.api.apiKey }, {
         model_name: run.api.modelName, temperature: sampling.temperature, top_p: sampling.topP,
         image_size: sampling.imageSize, image_detail: sampling.imageDetail, max_tokens: maxTokens,
-        request_interval_ms: requestIntervalMs, concurrency: sampling.concurrency,
+        request_interval_ms: requestIntervalMs, concurrency: sampling.concurrency, request_timeout_sec: requestTimeoutSec,
       }), refine_existing: true, gbc,
     } satisfies GbcRefineOptions }),
   });
@@ -48,6 +61,14 @@ export default function GbcRefineTab({ gbcModels }: { gbcModels: GbcModels }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
           <GbcAnalysisFields models={gbcModels} value={limits} onChange={setLimits} disabled={run.processing} />
           <LlmSamplingFields value={sampling} onChange={setSampling} image samplingFirst extra={<div className="form-group" style={{ marginBottom: 0, flex: 1 }}><label className="form-label" htmlFor={`${id}-tokens`} style={{ display: 'flex', gap: 6, alignItems: 'center' }}><Hash size={13} />{t('llmTagger.maxTokens')}</label><NumberInput id={`${id}-tokens`} integer min={-1} max={8192} value={maxTokens} onChange={setMaxTokens} /></div>} />
+          <div className="form-group" style={{ marginBottom: 0, width: 'calc((100% - var(--space-3)) / 2)' }}>
+            <label className="form-label" htmlFor={`${id}-request-timeout`} title={t('llmApi.requestTimeoutTip')} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <Clock size={13} />{t('llmApi.requestTimeout')}
+            </label>
+            <NumberInput id={`${id}-request-timeout`} integer min={REQUEST_TIMEOUT_SEC.min} max={REQUEST_TIMEOUT_SEC.max} step={1}
+              fallback={REQUEST_TIMEOUT_SEC.default} value={requestTimeoutSec} onChange={setRequestTimeoutSec}
+              title={t('llmApi.requestTimeoutTip')} />
+          </div>
           <Checkbox checked={saveGraph} onChange={setSaveGraph} disabled={run.processing} label={t('gbc.keepData')} size={14} />
         </div>
       </div>
