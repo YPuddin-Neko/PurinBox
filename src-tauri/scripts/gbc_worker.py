@@ -259,27 +259,10 @@ def configure_torch_runtime(config, gpu_accel=False):
         from kohakugbc_models.kernels import registry as kernel_registry
         kernel_registry.load_backends()
         if not gpu_accel:
-            for backend in ('triton', 'compile'):
-                original_probe = kernel_registry.PROBES.get(backend)
-
-                def make_disabled_probe(prev):
-                    def disabled_probe(device):
-                        if torch.device(device).type == 'cuda':
-                            return 'GBC GPU acceleration disabled'
-                        return prev(device) if prev else None
-                    return disabled_probe
-
-                kernel_registry.register_probe(backend, make_disabled_probe(original_probe))
+            for backend in ('triton', 'tilelang', 'compile'):
+                kernel_registry.UNAVAILABLE.setdefault(backend, 'GBC GPU acceleration disabled')
         elif 'triton' in kernel_registry.UNAVAILABLE:
-            triton_reason = kernel_registry.UNAVAILABLE['triton']
-            original_probe = kernel_registry.PROBES.get('compile')
-
-            def compile_probe(device):
-                if torch.device(device).type == 'cuda':
-                    return triton_reason
-                return original_probe(device) if original_probe else None
-
-            kernel_registry.register_probe('compile', compile_probe)
+            kernel_registry.UNAVAILABLE.setdefault('compile', kernel_registry.UNAVAILABLE['triton'])
     except Exception:
         pass
 

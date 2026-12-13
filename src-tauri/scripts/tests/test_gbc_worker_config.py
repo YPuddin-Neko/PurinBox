@@ -43,14 +43,10 @@ class DeviceConfigTests(unittest.TestCase):
         fake_torch = types.ModuleType('torch')
         fake_torch.set_float32_matmul_precision = Mock()
         fake_torch.backends = types.SimpleNamespace(cudnn=types.SimpleNamespace(allow_tf32=False))
-        fake_torch.device = lambda d: types.SimpleNamespace(type=str(d).split(':')[0])
 
-        probes = {'triton': lambda dev: None, 'compile': lambda dev: None}
         fake_registry = types.ModuleType('kohakugbc_models.kernels.registry')
         fake_registry.UNAVAILABLE = dict(unavailable or {})
-        fake_registry.PROBES = probes
         fake_registry.load_backends = Mock()
-        fake_registry.register_probe = lambda name, fn: probes.__setitem__(name, fn)
 
         fake_kernels = types.ModuleType('kohakugbc_models.kernels')
         fake_kernels.registry = fake_registry
@@ -62,41 +58,40 @@ class DeviceConfigTests(unittest.TestCase):
             'kohakugbc_models.kernels': fake_kernels,
             'kohakugbc_models.kernels.registry': fake_registry,
         }
-        return fake_torch, probes, modules
+        return fake_torch, fake_registry, modules
 
     def test_cuda_runtime_defaults_to_safe_eager_fp32_when_gpu_accel_is_off(self):
-        fake_torch, probes, modules = self._mock_runtime()
+        fake_torch, fake_registry, modules = self._mock_runtime()
         config = {'engines': {'detect': {'devices': ['cuda:0']}}}
         with patch.dict(sys.modules, modules):
             configure_torch_runtime(config, gpu_accel=False)
 
         fake_torch.set_float32_matmul_precision.assert_not_called()
         self.assertFalse(fake_torch.backends.cudnn.allow_tf32)
-        self.assertIsNotNone(probes['triton']('cuda:0'))
-        self.assertIsNotNone(probes['compile']('cuda:0'))
-        self.assertIsNone(probes['compile']('cpu'))
+        for backend in ('triton', 'tilelang', 'compile'):
+            self.assertIn(backend, fake_registry.UNAVAILABLE)
+        self.assertNotIn('eager', fake_registry.UNAVAILABLE)
 
-    def test_cuda_runtime_enables_tf32_and_skips_compile_probe_without_triton(self):
-        fake_torch, probes, modules = self._mock_runtime({'triton': 'ModuleNotFoundError: no triton'})
+    def test_cuda_runtime_enables_tf32_and_marks_compile_unavailable_without_triton(self):
+        fake_torch, fake_registry, modules = self._mock_runtime({'triton': 'ModuleNotFoundError: no triton'})
         config = {'engines': {'detect': {'devices': ['cuda:0']}}}
         with patch.dict(sys.modules, modules):
             configure_torch_runtime(config, gpu_accel=True)
 
         fake_torch.set_float32_matmul_precision.assert_called_once_with('high')
         self.assertTrue(fake_torch.backends.cudnn.allow_tf32)
-        self.assertEqual(probes['compile']('cuda:0'), 'ModuleNotFoundError: no triton')
-        self.assertIsNone(probes['compile']('cpu'))
+        self.assertEqual(fake_registry.UNAVAILABLE['compile'], 'ModuleNotFoundError: no triton')
 
     def test_cuda_runtime_keeps_triton_and_compile_enabled_when_gpu_accel_is_on_with_triton(self):
-        fake_torch, probes, modules = self._mock_runtime()
+        fake_torch, fake_registry, modules = self._mock_runtime()
         config = {'engines': {'detect': {'devices': ['cuda:0']}}}
         with patch.dict(sys.modules, modules):
             configure_torch_runtime(config, gpu_accel=True)
 
         fake_torch.set_float32_matmul_precision.assert_called_once_with('high')
         self.assertTrue(fake_torch.backends.cudnn.allow_tf32)
-        self.assertIsNone(probes['triton']('cuda:0'))
-        self.assertIsNone(probes['compile']('cuda:0'))
+        self.assertNotIn('triton', fake_registry.UNAVAILABLE)
+        self.assertNotIn('compile', fake_registry.UNAVAILABLE)
 
     def test_non_cuda_runtime_skips_cuda_tuning(self):
         with patch.dict(sys.modules, {'torch': None}):
