@@ -31,7 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "category": "Graphics",
+    "category": "Graphics and Design",
     "shortDescription": "AI training dataset preparation toolbox",
     "licenseFile": "../LICENSE",
     "resources": [
