@@ -14,10 +14,14 @@ const { outputFiles } = buildSync({
       export { default as zh } from './src/i18n/locales/zh-CN';
       export { default as en } from './src/i18n/locales/en';
       export { default as ja } from './src/i18n/locales/ja';
+      export { detectSystemLanguage, resolveInitialLanguage } from './src/i18n';
     `,
     resolveDir: root,
   },
   bundle: true, platform: 'node', format: 'cjs', write: false,
+});
+Object.defineProperty(globalThis, 'localStorage', {
+  value: { getItem: () => null, setItem: () => {} }, configurable: true, writable: true,
 });
 const module = { exports: {} };
 new Function('module', 'exports', 'require', outputFiles[0].text)(module, module.exports, require);
@@ -31,7 +35,9 @@ function flatten(value, prefix = '', result = {}) {
   return result;
 }
 
-const locales = Object.fromEntries(Object.entries(module.exports).map(([lang, value]) => [lang, flatten(value)]));
+const locales = Object.fromEntries(
+  ['zh', 'en', 'ja'].map(lang => [lang, flatten(module.exports[lang])]),
+);
 
 test('all locales contain the same translation keys', () => {
   const keys = Object.keys(locales.zh).sort();
@@ -58,4 +64,20 @@ test('all pages and components resolve literal translation calls in every locale
       for (const key of keys) assert.equal(typeof values[key], 'string', `${file}: ${lang}: ${key}`);
     }
   }
+});
+
+test('initial language follows saved preference or system locale with English fallback', () => {
+  const { detectSystemLanguage, resolveInitialLanguage } = module.exports;
+  assert.equal(detectSystemLanguage(['zh-CN']), 'zh-CN');
+  assert.equal(detectSystemLanguage(['zh-TW', 'en-US']), 'zh-CN');
+  assert.equal(detectSystemLanguage(['ja-JP']), 'ja');
+  assert.equal(detectSystemLanguage(['en-US']), 'en');
+  assert.equal(detectSystemLanguage(['fr-FR']), 'en');
+  assert.equal(detectSystemLanguage(['C']), 'en');
+  assert.equal(detectSystemLanguage([]), 'en');
+  assert.equal(resolveInitialLanguage('zh-CN', ['en-US']), 'zh-CN');
+  assert.equal(resolveInitialLanguage('ja', ['en-US']), 'ja');
+  assert.equal(resolveInitialLanguage('invalid', ['en-US']), 'en');
+  assert.equal(resolveInitialLanguage(null, ['zh-Hans']), 'zh-CN');
+  assert.equal(resolveInitialLanguage(null, ['en-GB']), 'en');
 });

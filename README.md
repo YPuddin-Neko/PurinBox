@@ -12,7 +12,7 @@
 ![Rust](https://img.shields.io/badge/Rust-Tauri%202-orange)
 ![React](https://img.shields.io/badge/React-19-61DAFB)
 
-[下载](https://github.com/YPuddin-Neko/PurinBox/releases/latest) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [更新日志](CHANGELOG.md)
+[下载](https://github.com/YPuddin-Neko/PurinBox/releases/latest) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [更新日志](CHANGELOG.md) · [English](README.en.md)
 
 </div>
 
@@ -39,7 +39,7 @@ PurinBox 是基于 **Tauri 2 + React** 的跨平台桌面工具，面向二次�
 | **分辨率筛选** | 按宽高或分辨率阈值筛选图片并复制或清理 |
 | **分辨率分析** | 统计分辨率分布，识别低频尺寸并按宽高比推荐聚合方案 |
 | **保留指定文件** | 按规则批量保留或删除目录中的文件 |
-| **图片格式转换** | 批量转为 PNG、JPG、WebP、BMP（源文件另支持 TIFF、GIF、PSD） |
+| **图片格式转换** | 批量转为 PNG、JPG、WebP、BMP、AVIF（源文件另支持 TIFF、GIF、PSD） |
 | **转换透明通道** | 将透明图转换为指定纯色背景的不透明图片 |
 | **批量重命名** | 按前缀与序号批量重命名，支持打乱顺序与同步重命名关联标签 |
 | **透视变换** | 批量随机透视变换，用于数据增强 |
@@ -102,7 +102,7 @@ PurinBox 集成 KohakuGBC，用于结合画面局部区域与对象关系生成�
 #### 环境依赖
 
 - [Node.js](https://nodejs.org/) 20.19+ 或 22.12+
-- [Rust](https://www.rust-lang.org/tools/install) >= 1.88
+- [Rust](https://www.rust-lang.org/tools/install) >= 1.97
 - [Tauri 2 前置依赖](https://v2.tauri.app/start/prerequisites/)
 
 Linux 构建需额外安装系统库（以 Ubuntu / Debian 为例）：

@@ -77,7 +77,7 @@ await build({
   }],
 });
 
-globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+globalThis.localStorage = { getItem: key => (key === 'app_language' ? 'zh-CN' : null), setItem: () => {} };
 const lib = require(outfile);
 
 function fixture(dimensions, targets = {}, tolerance = 5) {
