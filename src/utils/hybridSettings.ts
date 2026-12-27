@@ -1,4 +1,4 @@
-/** 辅助打标上一次使用的设置：重启后回填，免去每次重复设置 */
+/** 混合打标上一次使用的设置：重启后回填，免去每次重复设置 */
 import type { TagOutputChoice } from './taggerOptions';
 
 const SETTINGS_KEY = 'hybrid_tagger_settings_v1';
@@ -27,6 +27,7 @@ export interface HybridSettings {
   outputFormat?: TagOutputChoice;
   presetId?: string;
   prompt?: string;
+  editedPrompts?: Record<string, string>;
 }
 
 /** 没有保存过设置（或内容无法解析）时返回 null */

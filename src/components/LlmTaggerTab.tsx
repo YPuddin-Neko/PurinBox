@@ -7,13 +7,15 @@ import ProgressLog from './ProgressLog';
 import LlmApiPanel from './LlmApiPanel';
 import LlmSamplingFields, { LLM_SAMPLING_DEFAULTS, type LlmSampling } from './LlmSamplingFields';
 import DatasetPathPanel from './DatasetPathPanel';
+import CustomSelect from './CustomSelect';
 import NumberInput from './ui/NumberInput';
 import Switch from './ui/Switch';
 import { useLlmBatchRun } from '../hooks/useLlmBatchRun';
 import { useTaggerJsonSimplified } from '../hooks/useTaggerJsonSimplified';
 import { getDefaultPrompts, switchDefaultPrompts } from '../utils/llmPrompts';
-import { LLM_TAGGER_DEFAULTS, REQUEST_TIMEOUT_SEC, SHORT_REPLY_THRESHOLD, buildLlmTaggerOptions, type TagFileFormat } from '../api/commandOptions';
+import { LLM_TAGGER_DEFAULTS, MOSS_FORMATS, REQUEST_TIMEOUT_SEC, SHORT_REPLY_THRESHOLD, buildLlmTaggerOptions, isOneOf, type TagFileFormat, type MossFormat } from '../api/commandOptions';
 import { storedCount, storedTimeout } from '../utils/hybridSettings';
+import { TAG_OUTPUT_CHOICES, tagOutputOptions, splitOutputFormat } from '../utils/taggerOptions';
 
 const ICON = { width: 13, height: 13, color: 'var(--color-text-tertiary)' } as const;
 const SHORT_REPLY_KEY = 'llm_tagger_short_reply_threshold';
@@ -41,9 +43,25 @@ export default function LlmTaggerTab() {
     }
   });
   const [skipExisting, setSkipExisting] = useState(false);
-  const [outputFormat, setOutputFormat] = useState<TagFileFormat>('txt');
+  const [outputFormat, setOutputFormat] = useState<TagFileFormat | MossFormat>('txt');
   const [jsonSimplified, setJsonSimplified] = useTaggerJsonSimplified();
-  const [prompts, setPrompts] = useState(() => getDefaultPrompts('txt', false));
+  const outputChoice = outputFormat === 'json' && jsonSimplified ? 'json_simplified' : outputFormat;
+  const changeOutput = (value: string) => {
+    if (!isOneOf(TAG_OUTPUT_CHOICES, value)) return;
+    const output = splitOutputFormat(value);
+    if (value === 'json' || value === 'json_simplified') setJsonSimplified(output.json_simplified);
+    setOutputFormat(output.moss_format ?? output.output_format);
+  };
+  // 三种结构分别保留编辑中的提示词，避免将分类标签的自定义回复格式带进 MOSS。
+  const [promptSets, setPromptSets] = useState(() => ({
+    regular: getDefaultPrompts('txt', false),
+    moss_caption: getDefaultPrompts('moss_caption', false),
+    moss_layout: getDefaultPrompts('moss_layout', false),
+  }));
+  const promptKey = isOneOf(MOSS_FORMATS, outputFormat) ? outputFormat : 'regular';
+  const prompts = promptSets[promptKey];
+  const changePrompt = (field: 'sys' | 'user', value: string) =>
+    setPromptSets(prev => ({ ...prev, [promptKey]: { ...prev[promptKey], [field]: value } }));
   const run = useLlmBatchRun({ event: 'llm-tagger-progress', taskId: 'llm-tagger' });
   const { api } = run;
   useEffect(() => {
@@ -55,9 +73,10 @@ export default function LlmTaggerTab() {
 
   // 输出格式变化（包括在 Tagger 打标子页改了简化格式）时，仍是默认值的提示词换成新格式的默认值
   useEffect(() => {
-    setPrompts(prev => {
-      const next = switchDefaultPrompts(prev, outputFormat, jsonSimplified);
-      return next.sys === prev.sys && next.user === prev.user ? prev : next;
+    if (isOneOf(MOSS_FORMATS, outputFormat)) return;
+    setPromptSets(prev => {
+      const next = switchDefaultPrompts(prev.regular, outputFormat, jsonSimplified);
+      return next.sys === prev.regular.sys && next.user === prev.regular.user ? prev : { ...prev, regular: next };
     });
   }, [outputFormat, jsonSimplified]);
 
@@ -80,8 +99,7 @@ export default function LlmTaggerTab() {
           top_p: sampling.topP,
           short_reply_threshold: shortReplyThreshold,
           skip_existing: skipExisting,
-          output_format: outputFormat,
-          json_simplified: jsonSimplified,
+          ...splitOutputFormat(outputChoice),
           request_interval_ms: requestIntervalMs,
           concurrency: sampling.concurrency,
           request_timeout_sec: requestTimeoutSec,
@@ -89,14 +107,6 @@ export default function LlmTaggerTab() {
       }),
     });
   };
-
-  const formatButton = (active: boolean, enabled = true) => ({
-    padding: '2px 10px', borderRadius: 'var(--radius-sm)',
-    border: `1px solid ${active ? 'var(--color-border-active)' : 'var(--color-border)'}`,
-    background: active ? 'var(--color-accent-soft)' : 'transparent',
-    color: active ? 'var(--color-accent-primary)' : 'var(--color-text-tertiary)',
-    fontSize: 11, fontWeight: 600, cursor: enabled ? 'pointer' : 'not-allowed', opacity: enabled ? 1 : 0.4,
-  });
 
   const maxTokensField = (
     <div className="form-group" style={{ marginBottom: 0, flex: 1 }}>
@@ -121,42 +131,33 @@ export default function LlmTaggerTab() {
             <LlmSamplingFields value={sampling} onChange={setSampling} image samplingFirst extra={maxTokensField}
               shortReplyWarning={{ value: shortReplyThreshold, onChange: setShortReplyThreshold }}
               imageSizePlaceholder={t('llmTagger.imageSizePlaceholder')} />
-            <div className="form-group" style={{ marginBottom: 0, width: 'calc((100% - var(--space-3)) / 2)' }}>
-              <label className="form-label" htmlFor={`${ids}-request-timeout`} title={t('llmApi.requestTimeoutTip')} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Clock style={ICON} /> {t('llmApi.requestTimeout')}
-              </label>
-              <NumberInput id={`${ids}-request-timeout`} integer min={REQUEST_TIMEOUT_SEC.min} max={REQUEST_TIMEOUT_SEC.max} step={1}
-                fallback={REQUEST_TIMEOUT_SEC.default} value={requestTimeoutSec} onChange={setRequestTimeoutSec}
-                title={t('llmApi.requestTimeoutTip')} />
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 'var(--space-3)', alignItems: 'end' }}>
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor={`${ids}-request-timeout`} title={t('llmApi.requestTimeoutTip')} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Clock style={ICON} /> {t('llmApi.requestTimeout')}
+                </label>
+                <NumberInput id={`${ids}-request-timeout`} integer min={REQUEST_TIMEOUT_SEC.min} max={REQUEST_TIMEOUT_SEC.max} step={1}
+                  fallback={REQUEST_TIMEOUT_SEC.default} value={requestTimeoutSec} onChange={setRequestTimeoutSec}
+                  title={t('llmApi.requestTimeoutTip')} />
+              </div>
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label" id={`${ids}-output`}>{t('llmTagger.outputFormat')}</label>
+                <CustomSelect labelledBy={`${ids}-output`} value={outputChoice} options={tagOutputOptions(t, 'vlm')}
+                  disabled={run.processing} onChange={changeOutput} />
+              </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Switch id={`${ids}-skip`} checked={skipExisting} onChange={setSkipExisting} />
               <label className="form-label" htmlFor={`${ids}-skip`} style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                 {t('llmTagger.skipExisting')}
               </label>
-              <div style={{ flex: 1 }} />
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
-                <span style={{ color: 'var(--color-text-tertiary)', fontWeight: 500 }}>{t('llmTagger.outputFormat')}</span>
-                {(['txt', 'json'] as const).map(format => (
-                  <button key={format} onClick={() => setOutputFormat(format)} style={formatButton(outputFormat === format)}>.{format}</button>
-                ))}
-                {(['full', 'simplified'] as const).map(mode => {
-                  const isJson = outputFormat === 'json';
-                  return (
-                    <button key={mode} disabled={!isJson} onClick={() => setJsonSimplified(mode === 'simplified')}
-                      style={formatButton(isJson && (mode === 'simplified') === jsonSimplified, isJson)}>
-                      {mode === 'full' ? t('llmTagger.fullFormat') : t('llmTagger.simplified')}
-                    </button>
-                  );
-                })}
-              </div>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label className="form-label" htmlFor={`${ids}-sys`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <MessageSquare style={ICON} /> System Prompt
               </label>
               <textarea id={`${ids}-sys`} className="form-input" rows={3} value={prompts.sys}
-                onChange={e => { const sys = e.target.value; setPrompts(prev => ({ ...prev, sys })); }}
+                onChange={e => changePrompt('sys', e.target.value)}
                 style={{ resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }} />
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
@@ -164,7 +165,7 @@ export default function LlmTaggerTab() {
                 <MessageSquare style={ICON} /> User Prompt
               </label>
               <textarea id={`${ids}-user`} className="form-input" rows={2} value={prompts.user}
-                onChange={e => { const user = e.target.value; setPrompts(prev => ({ ...prev, user })); }}
+                onChange={e => changePrompt('user', e.target.value)}
                 style={{ resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }} />
             </div>
           </div>

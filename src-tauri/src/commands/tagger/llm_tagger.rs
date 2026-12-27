@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::ProgressEvent;
+use super::{moss_output, ProgressEvent};
 use crate::commands::llm_batch::{self, ItemOutcome, LlmBatchResult};
 use crate::commands::llm_client::{self, ChatError, ChatMessage, ChatParams, RequestThrottle};
 use crate::commands::{collect_image_files_with_recursive, file_name_lossy, ProblemArchive};
@@ -13,8 +13,18 @@ const EVENT: &str = "llm-tagger-progress";
 
 pub(super) static LLM_CANCELLED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct MossPrompts {
+    sys: String,
+    user: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmTaggerOptions {
+    #[serde(default)]
+    pub moss_format: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub moss_prompts: HashMap<String, MossPrompts>,
     #[serde(default)]
     pub refine_existing: bool,
     #[serde(default)]
@@ -62,6 +72,17 @@ pub struct LlmTaggerOptions {
 }
 
 impl LlmTaggerOptions {
+    fn params(&self) -> ChatParams<'_> {
+        ChatParams {
+            endpoint: &self.api_endpoint,
+            api_key: &self.api_key,
+            model: &self.model_name,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            top_p: self.top_p,
+        }
+    }
+
     pub(super) fn event(&self) -> &'static str {
         if self.refine_existing { "gbc-refine-progress" } else { EVENT }
     }
@@ -94,16 +115,42 @@ fn existing_input(path: &Path, format: &str) -> Result<(String, Option<serde_jso
 
 fn existing_format(image: &Path) -> Option<&'static str> {
     if image.with_extension("json").is_file() { Some("json") }
+    else if super::has_label(image, "moss.json") { Some("moss.json") }
     else if image.with_extension("txt").is_file() || image.with_extension("gbc.json").is_file() { Some("txt") }
     else { None }
 }
 
+// 「沿用原格式」逐图选择模板。同名普通 JSON 和独立 MOSS 文件并存时，仍细化普通 JSON。
+fn existing_options(image: &Path, options: &LlmTaggerOptions) -> Result<LlmTaggerOptions, String> {
+    let ext = existing_format(image).ok_or("找不到已有标签")?;
+    let mut current = options.clone();
+    current.output_format = if ext == "txt" { "txt" } else { "json" }.into();
+    if ext != "txt" {
+        let raw = std::fs::read(image.with_extension(ext)).map_err(|e| format!("无法读取已有标签：{e}"))?;
+        let doc = serde_json::from_slice(&raw).map_err(|e| format!("JSON 标签无效：{e}"))?;
+        if let Some(format) = crate::commands::moss::kind(&doc) {
+            if ext == "json" && super::has_label(image, "moss.json") {
+                return Err("图片对应两份 MOSS 标注，未覆盖".into());
+            }
+            let prompts = current.moss_prompts.remove(format).ok_or("缺少对应的 MOSS 提示词")?;
+            current.moss_format = Some(format.into());
+            current.system_prompt = prompts.sys;
+            current.user_prompt = prompts.user;
+        } else if ext == "moss.json" {
+            return Err("无法识别现有 MOSS 标注".into());
+        }
+    }
+    Ok(current)
+}
+
 fn existing_files(options: &LlmTaggerOptions) -> Result<Vec<PathBuf>, String> {
     let input = PathBuf::from(&options.input_path);
-    let files: Vec<_> = collect_image_files_with_recursive(&input, options.recursive)?.into_iter().filter(|p| existing_format(p).is_some()).collect();
+    let files: Vec<_> = collect_image_files_with_recursive(&input, options.recursive)?.into_iter()
+        .filter(|p| existing_format(p).is_some())
+        .collect();
     let mut targets = HashSet::new();
     for path in &files {
-        if !targets.insert(path.with_extension(existing_format(path).unwrap())) { return Err("存在共用同一标签文件的重名图片，请先区分文件名".into()); }
+        if !targets.insert(path.with_extension(existing_format(path).unwrap_or("moss.json"))) { return Err("存在共用同一标签文件的重名图片，请先区分文件名".into()); }
     }
     if files.is_empty() { return Err("未找到带有同名 TXT、JSON 标签或 GBC 数据的图片".into()); }
     Ok(files)
@@ -137,6 +184,9 @@ pub async fn start_llm_tagging(
     let _busy = crate::commands::BusyGuard::acquire(&LLM_RUNNING, "LLM 打标")?;
     LLM_CANCELLED.store(false, Ordering::SeqCst);
     crate::commands::python_env::clear_pending_cancel(options.event());
+    if options.moss_format.is_some() && (options.output_format != "json" || options.gbc.as_ref().is_some_and(|g| g.content_type != "caption")) {
+        return Err("MOSS 标注需要 JSON 输出和自然语言分析配置".into());
+    }
     if options.refine_existing && options.gbc.as_ref().is_none_or(|g| g.content_type != "caption") {
         return Err("GBC 细化需要自然语言分析配置".into());
     }
@@ -157,6 +207,9 @@ async fn run_llm_tagging<R: tauri::Runtime>(
     let input = PathBuf::from(&options.input_path);
     let input_dir = if input.is_file() { input.parent().unwrap().to_path_buf() } else { input.clone() };
     let files = if options.refine_existing { existing_files(&options)? } else { collect_image_files_with_recursive(&input, options.recursive)? };
+    if let Some(format) = &options.moss_format {
+        moss_output::check_batch(&files, format)?;
+    }
     let total = files.len() as u32;
     ProgressEvent::new("info", format!("读取到 {} 张图片", total))
         .at(0, total)
@@ -166,13 +219,16 @@ async fn run_llm_tagging<R: tauri::Runtime>(
     let skipped: Arc<HashSet<PathBuf>> = Arc::new(if options.skip_existing && !options.refine_existing {
         files
             .iter()
-            .filter(|path| super::has_labels(path))
+            .filter(|path| match &options.moss_format {
+                Some(format) => moss_output::complete(path, format),
+                None => super::has_labels(path),
+            })
             .cloned()
             .collect()
     } else {
         HashSet::new()
     });
-    let analyzer = if options.gbc.is_some() {
+    let analyzer = if options.gbc.is_some() && skipped.len() < files.len() {
         let (app, config) = (app.clone(), options.clone());
         let cache_only = files.iter().all(|path| skipped.contains(path) || path.with_extension("gbc.json").is_file());
         Some((tauri::async_runtime::spawn_blocking(move || super::gbc::Analyzer::start_llm(&app, &config, cache_only)).await.map_err(|e| e.to_string())??).into_shared())
@@ -203,10 +259,11 @@ async fn run_llm_tagging<R: tauri::Runtime>(
                         warning: false,
                     };
                 }
-                if options.refine_existing {
-                    let mut current = (*options).clone();
-                    current.output_format = existing_format(&path).unwrap_or("txt").into();
-                    tag_file(&client, &path, &current, &throttle, analyzer).await
+                if options.refine_existing && options.moss_format.is_none() {
+                    match existing_options(&path, &options) {
+                        Ok(current) => tag_file(&client, &path, &current, &throttle, analyzer).await,
+                        Err(error) => ItemOutcome::rejected(file_name_lossy(&path), error.into()),
+                    }
                 } else {
                     tag_file(&client, &path, &options, &throttle, analyzer).await
                 }
@@ -230,7 +287,26 @@ async fn tag_file(
     throttle: &RequestThrottle,
     analyzer: Option<super::gbc::SharedAnalyzer>,
 ) -> ItemOutcome {
+    if let Some(format) = &options.moss_format {
+        let request = moss_output::Request {
+            format,
+            source: if options.refine_existing { moss_output::Source::Existing } else { moss_output::Source::Image },
+            system: &options.system_prompt,
+            prompt: &options.user_prompt,
+            params: options.params(),
+            image_size: options.image_size,
+            image_detail: &options.image_detail,
+            trigger: "",
+            threshold: options.short_reply_threshold,
+            skip_existing: options.skip_existing && !options.refine_existing,
+            cancel: &LLM_CANCELLED,
+        };
+        return request.run(client, path, throttle, analyzer).await;
+    }
     let filename = file_name_lossy(path);
+    if options.output_format == "json" && moss_output::protected_json(path) {
+        return ItemOutcome::Done { message: format!("[跳过] {filename}（已有 MOSS 标注）"), warning: false };
+    }
     let start = std::time::Instant::now();
     let written = async {
         let existing = if options.refine_existing { Some(existing_input(path, &options.output_format)?) } else { None };
@@ -247,7 +323,7 @@ async fn tag_file(
                 Some(value) => if options.json_simplified { value["nl"].as_str() } else { value["ai_output"]["nl"].as_str() }.unwrap_or(""),
                 None => &content,
             } };
-            let params = ChatParams { endpoint: &options.api_endpoint, api_key: &options.api_key, model: &options.model_name, temperature: options.temperature, max_tokens: options.max_tokens, top_p: options.top_p };
+            let params = options.params();
             let refined = super::gbc::refine_caption(&graph, client, path, caption, &params, throttle, &LLM_CANCELLED, options.image_size, &options.image_detail).await?;
             warning_text = refined.clone();
             if let Some(value) = &mut json {
@@ -273,6 +349,9 @@ async fn tag_file(
             if std::fs::read_to_string(&source).map_err(|e| e.to_string())? != original {
                 return Err("标签文件在处理期间发生变化，未覆盖".into());
             }
+        }
+        if options.output_format == "json" && moss_output::protected_json(path) {
+            return Err("已有 MOSS 标注，未覆盖".into());
         }
         crate::commands::config_paths::write_file_atomic(&output, content.as_bytes())
             .map(|()| warnings)
@@ -320,14 +399,7 @@ async fn tag_with_llm(
     throttle: &RequestThrottle,
 ) -> Result<String, ChatError> {
     let data_url = llm_client::load_image_data_url(img_path, options.image_size).await?;
-    let params = ChatParams {
-        endpoint: &options.api_endpoint,
-        api_key: &options.api_key,
-        model: &options.model_name,
-        temperature: options.temperature,
-        max_tokens: options.max_tokens,
-        top_p: options.top_p,
-    };
+    let params = options.params();
     let messages = [
         ChatMessage::system(&options.system_prompt),
         ChatMessage::user(llm_client::vision_user_content(
@@ -859,5 +931,144 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             .iter()
             .filter(|e| matches!(e["status"].as_str(), Some("success" | "warning" | "error")))
             .all(|e| e["total"] == 4));
+    }
+    #[tokio::test]
+    async fn moss_auto_gbc_refines_each_original_format_in_one_batch() {
+        use moss_output::fixtures::{cached_graph, reply};
+        use crate::commands::test_support::{serve_n, write_response};
+        let _guard = super::super::gbc::TEST_BUSY_LOCK.lock().unwrap();
+        let temp = TempDir::new("moss_auto");
+        let mut opts = options();
+        opts.refine_existing = true;
+        opts.input_path = temp.to_string_lossy().into();
+        opts.short_reply_threshold = 1;
+        opts.concurrency = 2;
+        opts.moss_prompts = serde_json::from_value(json!({
+            "moss_caption":{"sys":"caption template","user":"return captions"},
+            "moss_layout":{"sys":"layout template","user":"return boxes"}
+        })).unwrap();
+        for name in ["primary.png", "side.png", "regular.png", "simple.png"] {
+            let path = temp.join(name);
+            image::RgbImage::new(64, 64).save(&path).unwrap();
+            opts.gbc = Some(cached_graph(&path));
+        }
+        let mut caption = reply("moss_caption");
+        caption["caption"]["long"] = "Previous description.".into();
+        let mut layout = reply("moss_layout");
+        layout["summary"]["caption"] = "Previous layout.".into();
+        std::fs::write(temp.join("primary.json"), caption.to_string()).unwrap();
+        std::fs::write(temp.join("side.moss.json"), layout.to_string()).unwrap();
+        std::fs::write(temp.join("regular.json"), r#"{"nl":"plain","tags":["solo"]}"#).unwrap();
+        std::fs::write(temp.join("regular.moss.json"), layout.to_string()).unwrap();
+        std::fs::write(temp.join("simple.txt"), "A photo.").unwrap();
+        let server = serve_n(4, |stream, request, _| {
+            let body = request.json().to_string();
+            let content = if body.contains("caption template") && body.contains("return captions") {
+                reply("moss_caption").to_string()
+            } else if body.contains("layout template") && body.contains("return boxes") {
+                reply("moss_layout").to_string()
+            } else {
+                "Refined plain caption.".into()
+            };
+            let result = json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]});
+            write_response(stream, "200 OK", "application/json", result.to_string().as_bytes());
+        });
+        opts.api_endpoint = server.url.clone();
+        let app = tauri::test::mock_app();
+        let result = run_llm_tagging(app.handle(), opts, client()).await.unwrap();
+        assert_eq!(result.success_count, 4, "{result:?}");
+        let read = |name: &str| std::fs::read_to_string(temp.join(name)).unwrap();
+        let doc = |name| serde_json::from_str::<serde_json::Value>(&read(name)).unwrap();
+        assert_eq!(doc("primary.json"), reply("moss_caption"));
+        assert_eq!(doc("side.moss.json"), reply("moss_layout"));
+        assert!(!temp.join("side.json").exists());
+        assert_eq!(doc("regular.json"), json!({"nl":"Refined plain caption.","tags":["solo"]}));
+        assert_eq!(read("regular.moss.json"), layout.to_string());
+        assert_eq!(read("simple.txt"), "Refined plain caption.");
+    }
+
+    #[tokio::test]
+    async fn moss_direct_and_cached_gbc_run_one_final_request_and_protect_other_formats() {
+        use moss_output::fixtures::{cached_graph, reply};
+        let _guard = super::super::gbc::TEST_BUSY_LOCK.lock().unwrap();
+        for format in ["moss_caption", "moss_layout"] {
+            for refine in [false, true] {
+                let temp = TempDir::new("moss_vlm");
+                let path = temp.join("sign.png");
+                image::RgbImage::new(64,64).save(&path).unwrap();
+                let expected = reply(format);
+                let server = serve_chat_reply(Some(&expected.to_string()), "stop");
+                let mut opts = options();
+                opts.input_path = temp.to_string_lossy().into();
+                opts.api_endpoint = server.url.clone();
+                opts.moss_format = Some(format.into());
+                opts.refine_existing = refine;
+                opts.skip_existing = !refine;
+                opts.short_reply_threshold = 1;
+                if refine {
+                    opts.gbc = Some(cached_graph(&path));
+                    std::fs::write(path.with_extension("txt"), "shopkeeper").unwrap();
+                }
+                let app = tauri::test::mock_app();
+                let result = run_llm_tagging(app.handle(), opts.clone(), client()).await.unwrap();
+                assert_eq!(result.success_count, 1, "{result:?}");
+                let saved = std::fs::read_to_string(path.with_extension("json")).unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), expected);
+                let body = server.requests.try_recv().unwrap().json();
+                let prompt = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+                if refine {
+                    assert!(prompt.contains("shopkeeper") && prompt.contains("A sign outside a shop."));
+                    assert_eq!(std::fs::read_to_string(path.with_extension("txt")).unwrap(), "shopkeeper");
+                    if format == "moss_layout" { assert!(prompt.contains("[8,16,56,48]")); }
+                }
+                if format == "moss_layout" { assert!(prompt.contains("width=64, height=64")); }
+                opts.api_endpoint = "http://127.0.0.1:1".into();
+                opts.refine_existing = false;
+                opts.gbc = None;
+                opts.skip_existing = true;
+                let skipped = run_llm_tagging(app.handle(), opts.clone(), client()).await.unwrap();
+                assert_eq!(skipped.success_count, 1, "{skipped:?}");
+                opts.moss_format = None;
+                opts.skip_existing = false;
+                let protected = run_llm_tagging(app.handle(), opts, client()).await.unwrap();
+                assert_eq!(protected.success_count, 1, "{protected:?}");
+                assert_eq!(std::fs::read_to_string(path.with_extension("json")).unwrap(), saved);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn moss_rejects_invalid_canvas_incomplete_captions_and_changed_detection_boxes() {
+        use moss_output::fixtures::{cached_graph, reply};
+        let _guard = super::super::gbc::TEST_BUSY_LOCK.lock().unwrap();
+        for format in ["moss_caption", "moss_layout"] {
+            let temp = TempDir::new("moss_errors");
+            let path = temp.join("sign.png");
+            image::RgbImage::new(64, 64).save(&path).unwrap();
+            let mut opts = options();
+            opts.input_path = temp.to_string_lossy().into();
+            opts.moss_format = Some(format.into());
+            let original = reply(format).to_string();
+            std::fs::write(path.with_extension("json"), &original).unwrap();
+            let mut invalid = reply(format);
+            if format == "moss_layout" {
+                opts.gbc = Some(cached_graph(&path));
+                opts.refine_existing = true;
+                invalid["items"][0]["bbox"][0] = 9.into();
+            } else {
+                invalid["caption"]["medium"] = "".into();
+            }
+            let mut resized = reply(format);
+            resized["width"] = 128.into();
+            resized["height"] = 128.into();
+            for doc in [invalid, resized] {
+                let server = serve_chat_reply(Some(&doc.to_string()), "stop");
+                opts.api_endpoint = server.url.clone();
+                let app = tauri::test::mock_app();
+                let result = run_llm_tagging(app.handle(), opts.clone(), client()).await.unwrap();
+                assert_eq!(result.fail_count, 1, "{result:?}");
+                assert_eq!(std::fs::read_to_string(path.with_extension("json")).unwrap(), original);
+            }
+        }
     }
 }

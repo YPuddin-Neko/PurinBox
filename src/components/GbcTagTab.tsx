@@ -100,11 +100,12 @@ function buildRegionTree(
 export type GbcTagTabHandle = { loadFolder: () => void; saveAll: () => void };
 
 export default forwardRef<GbcTagTabHandle, {
+  active: boolean;
   recursive: boolean;
   onDirtyChange: (n: number) => void;
   onLoadingChange: (v: boolean) => void;
   onSavingChange: (v: boolean) => void;
-}>(function GbcTagTab({ recursive, onDirtyChange, onLoadingChange, onSavingChange }, ref) {
+}>(function GbcTagTab({ active, recursive, onDirtyChange, onLoadingChange, onSavingChange }, ref) {
   const { t } = useTranslation();
   const navigate = useNavigate();
 
@@ -177,6 +178,7 @@ export default forwardRef<GbcTagTabHandle, {
 
   // Keyboard shortcuts: Left/Right images, Up/Down GBC regions, hold Space to hide boxes
   useEffect(() => {
+    if (!active) return;
     const isTypingTarget = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || Boolean(el?.isContentEditable);
@@ -220,7 +222,7 @@ export default forwardRef<GbcTagTabHandle, {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [zoomed, goPrevImage, goNextImage, treeNodes, region, current]);
+  }, [active, zoomed, goPrevImage, goNextImage, treeNodes, region, current]);
 
   const load = async (path?: string) => {
     try {

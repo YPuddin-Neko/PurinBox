@@ -133,15 +133,18 @@ fn label_format(options: &TaggerOptions) -> &'static str {
 }
 
 fn should_skip(path: &Path, options: &TaggerOptions) -> bool {
+    if !options.hybrid_mode && label_format(options) == "json" && super::moss_output::protected_json(path) {
+        return true;
+    }
     options.existing_tags_action == "skip"
         && if options.hybrid_mode {
-            super::has_labels(path)
+            super::has_labels(path) || (options.moss_format.is_some() && super::has_label(path, "moss.json"))
         } else {
             super::has_label(path, label_format(options))
         }
 }
 
-/// 标签写到哪里（发给 Python 的 tag_output_path）：辅助打标写草稿，否则写图片旁的同名标签文件
+/// 标签写到哪里（发给 Python 的 tag_output_path）：混合打标写草稿，否则写图片旁的同名标签文件
 fn tag_output_path(image: &Path, options: &TaggerOptions) -> PathBuf {
     if options.hybrid_mode {
         super::hybrid::draft_path(image, label_format(options))
@@ -179,7 +182,7 @@ pub(super) fn all_skipped(options: &TaggerOptions) -> Result<Option<ProcessResul
         }))
 }
 
-/// 辅助打标：清掉本轮要重打的图片的旧草稿和图片已不存在的残留草稿，
+/// 混合打标：清掉本轮要重打的图片的旧草稿和图片已不存在的残留草稿，
 /// 避免推理失败后调优阶段读到上一轮的结果。跳过的图片（已有标签）的草稿不动：
 /// 跑过准备阶段时是刚从已有标签复制来的；没跑时调优阶段同样按已有标签跳过它们并删掉草稿
 fn clear_pending_drafts(
@@ -321,7 +324,7 @@ pub fn run_tagging(
 ///
 /// - 已有标签要跳过的、文件名不是有效 UTF-8 的先处理掉，其余的才发给 Python；
 /// - Python 进程退出、无响应、回了不带图片的批次级错误或对不上的结果时中止：
-///   没有结果的图片全部计为失败、复制进 Fail/，返回 Err（不发 done），辅助打标据此停止后续阶段；
+///   没有结果的图片全部计为失败、复制进 Fail/，返回 Err（不发 done），混合打标据此停止后续阶段；
 /// - 取消时发带 cancelled 的终态 done 并返回 Ok。
 fn run_tagging_process<R: Runtime>(
     app: &AppHandle<R>,

@@ -9,24 +9,20 @@ import { useTranslation } from 'react-i18next';
 import AiTaggerTab from '../components/AiTaggerTab';
 import LlmTaggerTab from '../components/LlmTaggerTab';
 import HybridTaggerTab from '../components/HybridTaggerTab';
-import { useAppSettings } from '../components/ThemeProvider';
 
 export default function TaggerPage() {
   const { t } = useTranslation();
-  const { hybridTaggerEnabled } = useAppSettings();
   const location = useLocation();
   const gbcModels = useGbcModels();
-  const [activeTab, setActiveTab] = useState(location.state?.gbcImage ? 'gbc' : 'ai');
+  const [tab, setActiveTab] = useState(location.state?.gbcImage ? 'gbc' : 'ai');
   useEffect(() => { if (location.state?.gbcImage) setActiveTab('gbc'); }, [location.key, location.state]);
 
   const tabs = [
     { id: 'ai', label: t('tagger.aiTab') },
     { id: 'llm', label: t('tagger.llmTab') },
     { id: 'gbc', label: t('gbc.refineTab') },
-    ...(hybridTaggerEnabled ? [{ id: 'hybrid', label: t('tagger.hybridTab') }] : []),
+    { id: 'hybrid', label: t('tagger.hybridTab') },
   ];
-
-  const tab = !hybridTaggerEnabled && activeTab === 'hybrid' ? 'ai' : activeTab;
 
   return (
     <div className="page">

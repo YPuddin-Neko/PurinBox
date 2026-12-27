@@ -4,6 +4,7 @@ pub mod hybrid;
 pub mod inference;
 pub mod llm_tagger;
 pub mod models;
+pub(crate) mod moss_output;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ use inference::{Tally, EVENT};
 /// 打标选项
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaggerOptions {
+    #[serde(default)]
+    pub moss_format: Option<String>,
     pub input_path: String,
     pub model_id: String,
     pub general_threshold: f32,
@@ -104,7 +107,7 @@ pub struct OnnxModelInfo {
 pub(crate) const NON_UTF8_NAME: &str = "文件名不是有效的 UTF-8";
 
 /// 图片旁有没有 `format`（"txt" / "json"）格式的标签：同名标签文件存在且不是空文件。
-/// 「已有标签」只按这一条判断——打标跳过已有标签、辅助打标复用已有标签、VLM 打标跳过已有标签都用它。
+/// 「已有标签」只按这一条判断——打标跳过已有标签、混合打标复用已有标签、VLM 打标跳过已有标签都用它。
 pub(crate) fn has_label(image: &Path, format: &str) -> bool {
     std::fs::metadata(image.with_extension(format))
         .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
@@ -380,6 +383,29 @@ fn begin_tagging_run() {
     super::begin_run(EVENT);
 }
 
+// 失败或取消时不会进入 VLM 收尾，须在释放打标锁之前移除本批中间文件。
+fn finish_local_stage(
+    input: &Path,
+    recursive: bool,
+    result: Result<ProcessResult, String>,
+    cancelled: bool,
+) -> Result<ProcessResult, String> {
+    if result.is_err() || cancelled {
+        let cleanup = if input.is_dir() {
+            hybrid::clear_residual_drafts(input, recursive, false)
+        } else {
+            hybrid::clear_drafts(input)
+        };
+        if let Err(error) = cleanup {
+            return Err(match result {
+                Err(cause) => format!("{cause}，{error}"),
+                Ok(_) => error,
+            });
+        }
+    }
+    result
+}
+
 /// 开始打标
 #[tauri::command]
 pub async fn start_tagging(
@@ -388,7 +414,19 @@ pub async fn start_tagging(
 ) -> Result<ProcessResult, String> {
     let _busy = crate::commands::BusyGuard::acquire(&TAGGING_RUNNING, "打标")?;
     begin_tagging_run();
+    if !options.hybrid_mode {
+        return run_local_tagging(app, options).await;
+    }
+    let input = PathBuf::from(&options.input_path);
+    let recursive = options.recursive;
+    let result = run_local_tagging(app, options).await;
+    finish_local_stage(&input, recursive, result, inference::is_tagging_cancelled())
+}
 
+async fn run_local_tagging(
+    app: tauri::AppHandle,
+    options: TaggerOptions,
+) -> Result<ProcessResult, String> {
     if options.hybrid_mode {
         let scan_options = options.clone();
         let skipped = tokio::task::spawn_blocking(move || inference::all_skipped(&scan_options))
@@ -457,11 +495,13 @@ async fn ensure_model_files(
     Ok(get_model_dir(&model.id))
 }
 
-// ═══════════════ 辅助打标：准备已有标签 ═══════════════
+// ═══════════════ 混合打标：准备已有标签 ═══════════════
 
-/// 辅助打标「优先使用已有标签」时的第一步，见 `prepare_hybrid_tags`
+/// 混合打标「优先使用已有标签」时的第一步，见 `prepare_hybrid_tags`
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PrepareHybridTagsOptions {
+    #[serde(default)]
+    pub moss_format: Option<String>,
     pub input_path: String,
     /// 提供标签分类词表的模型：JSON 输出时把已有 txt 标签按它的词表分类（缺文件时先下载）
     pub model_id: String,
@@ -485,13 +525,23 @@ pub async fn prepare_hybrid_tags(
 ) -> Result<ProcessResult, String> {
     let _busy = crate::commands::BusyGuard::acquire(&TAGGING_RUNNING, "打标")?;
     begin_tagging_run();
+    let input = PathBuf::from(&options.input_path);
+    let recursive = options.recursive;
+    let result = prepare_local_tags(app, options).await;
+    finish_local_stage(&input, recursive, result, inference::is_tagging_cancelled())
+}
 
+async fn prepare_local_tags(
+    app: tauri::AppHandle,
+    options: PrepareHybridTagsOptions,
+) -> Result<ProcessResult, String> {
     let scan = options.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         hybrid::prepare_sources(
             Path::new(&scan.input_path),
             scan.recursive,
             &scan.file_format,
+            scan.moss_format.is_some(),
         )
     })
     .await
@@ -732,8 +782,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hybrid_stop_before_vlm_discards_only_temporary_labels() {
+        let root = TempDir::new("hybrid_early_stop");
+        let image = root.join("source.png");
+        let label = image.with_extension("json");
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(&label, b"original").unwrap();
+        for format in ["json", "txt"] {
+            let draft = hybrid::draft_path(&image, format);
+            std::fs::write(&draft, b"temp").unwrap();
+            finish_local_stage(&root, false, Ok(ProcessResult::default()), false).unwrap();
+            assert!(draft.is_file());
+            finish_local_stage(&root, false, Ok(ProcessResult::default()), true).unwrap();
+            assert!(!draft.exists());
+            std::fs::write(&draft, b"temp").unwrap();
+            assert!(finish_local_stage(&image, false, Err("error".into()), false).is_err());
+            assert!(!draft.exists());
+        }
+        assert_eq!(std::fs::read(label).unwrap(), b"original");
+    }
+
     fn options(input: &Path, file_format: &str, simplified: bool) -> PrepareHybridTagsOptions {
         PrepareHybridTagsOptions {
+            moss_format: None,
             input_path: input.to_string_lossy().into_owned(),
             model_id: "mock".into(),
             file_format: file_format.into(),
@@ -752,6 +824,7 @@ mod tests {
             Path::new(&options.input_path),
             options.recursive,
             &options.file_format,
+            options.moss_format.is_some(),
         )
         .unwrap();
         let result = complete_preparation(app.handle(), options, prepared, converter);
@@ -946,7 +1019,7 @@ time.sleep(30)
             }
         });
         let options = options(&input, "json", false);
-        let prepared = hybrid::prepare_sources(&input, true, "json").unwrap();
+        let prepared = hybrid::prepare_sources(&input, true, "json", false).unwrap();
         let started = std::time::Instant::now();
         let result = complete_preparation(app.handle(), &options, prepared, Some(&converter));
         inference::reset_tagging_cancel();

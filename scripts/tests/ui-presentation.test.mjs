@@ -14,11 +14,14 @@ after(() => rmSync(output, { recursive: true, force: true }));
 const outfile = join(output, 'ui.cjs');
 await build({
   stdin: { contents: `
+    import { Children } from 'react';
     import { renderToStaticMarkup } from 'react-dom/server';
     import i18n from 'i18next';
     import { initReactI18next } from 'react-i18next';
     import { ListPlus } from 'lucide-react';
     import { Modal } from './src/components/Modal';
+    import CustomSelect from './src/components/CustomSelect';
+    import { tagOutputOptions } from './src/utils/taggerOptions';
     import ScopeToggle from './src/components/ScopeToggle';
     import LlmApiPanel from './src/components/LlmApiPanel';
     import ImageGridColumn from './src/components/ImageGridColumn';
@@ -41,12 +44,50 @@ await build({
       search="" onSearch={noop} filter="all" onFilter={noop} selected={-1} onSelect={noop} badge={noop} />);
     export const natural = () => renderToStaticMarkup(<NaturalLangTab images={[]} setImages={noop} onError={noop} />);
     export const hint = lng => i18n.getResource(lng, 'translation', 'naturalLang.clickToTranslate');
+    export function modelMenu() {
+      const options = Array.from({ length: 110 }, (_, index) => ({ value: String(index), label: 'Model ' + index }));
+      function Probe() {
+        const tree = CustomSelect({ options, value: '89', onChange: noop });
+        const [trigger, dropdown] = tree.props.children;
+        if (!dropdown) trigger.props.onClick();
+        return dropdown;
+      }
+      return renderToStaticMarkup(<Probe />);
+    }
+    export function outputMenu(clicks, onChange) {
+      const options = tagOutputOptions(key => key.split('.').pop(), 'hybrid');
+      const states = [];
+      function Probe() {
+        const tree = CustomSelect({ options, value: 'moss_layout', onChange });
+        const buttons = new Map();
+        function visit(node) {
+          if (!node?.props) return;
+          const { children, onClick } = node.props;
+          if (node.type === 'button') buttons.set(children[0].props.children, onClick);
+          Children.forEach(children, visit);
+        }
+        const [trigger, dropdown] = tree.props.children;
+        visit(dropdown);
+        states.push([...buttons.keys()]);
+        // 直接触发组件的点击回调，由 React 在同一轮服务端渲染内更新状态。
+        if (states.length === 1) trigger.props.onClick();
+        else if (clicks.length) buttons.get(clicks.shift())();
+        return null;
+      }
+      renderToStaticMarkup(<Probe />);
+      return states;
+    }
   `, loader: 'tsx', resolveDir: root },
   bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', loader: { '.css': 'empty' }, outfile,
   plugins: [{
     name: 'server-portal',
     setup(builder) {
-      builder.onResolve({ filter: /^react-dom$/ }, args => basename(args.importer) === 'Modal.tsx'
+      // SSR 没有浏览器布局，模拟菜单在窗口下半区向上展开。
+      builder.onLoad({ filter: /CustomSelect\.tsx$/ }, ({ path }) => ({
+        contents: readFileSync(path, 'utf8').replace(/(\[dropdownPos, setDropdownPos\].*?\()null\);/, '$1{ left: 0, width: 200, bottom: 249, flipUp: true });'),
+        loader: 'tsx',
+      }));
+      builder.onResolve({ filter: /^react-dom$/ }, args => ['Modal.tsx', 'CustomSelect.tsx'].includes(basename(args.importer))
         ? { path: 'portal', namespace: 'fixture' } : undefined);
       builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const createPortal = children => children;' }));
     },
@@ -62,6 +103,25 @@ const renderModal = callback => {
     else globalThis.document = previous;
   }
 };
+
+test('upward model menus clear the top offset and keep the full list and selection', () => {
+  const html = renderModal(ui.modelMenu);
+  assert.match(html, /cs-flip-up/);
+  assert.match(html, /top:auto/);
+  assert.match(html, /bottom:249px/);
+  assert.equal([...html.matchAll(/class="cs-option-label"/g)].length, 110);
+  assert.match(html, /class="cs-option active"><span class="cs-option-label">Model 89<\/span>/);
+});
+
+test('hybrid output groups toggle inline without selecting an output until a leaf is clicked', () => {
+  const changes = [];
+  const clicks = ['JSON', 'JSON', 'TXT', 'JSON', 'MOSS Caption'];
+  const states = renderModal(() => ui.outputMenu(clicks, v => changes.push([clicks.length, v])));
+  const closed = ['TXT', 'JSON'];
+  const json = [...closed, 'fullFormat', 'simplified', 'MOSS Caption', 'MOSS Layout'];
+  assert.deepEqual(states, [[], closed, json, closed, ['TXT', 'txtTags', 'txtCaption', 'JSON'], json, []]);
+  assert.deepEqual(changes, [[0, 'moss_caption']]);
+});
 
 test('TXT batch dialogs retain their plain frame without changing shared default dialogs', () => {
   const plain = renderModal(() => ui.modal({ plain: true, width: 380 }));

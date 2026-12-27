@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,19 +11,21 @@ use super::llm_client::{
 };
 use super::tag_manager::is_full_json;
 use super::tag_text::{field_tags, split_tags};
-use super::tagger::hybrid;
+use super::tagger::{hybrid, moss_output};
 use super::{ProblemArchive, ProgressEvent};
 use crate::commands::{collect_image_files_with_recursive_excluding, output_path_for_input};
 
 const EVENT: &str = "tag-refine-progress";
 
-/// 辅助打标里本地标签为空的图片的错误
+/// 混合打标里本地标签为空的图片的错误
 const EMPTY_LOCAL_LABELS: &str = "本地标签为空，已跳过 VLM 打标";
 
 static TAG_REFINE_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagRefineOptions {
+    #[serde(default)]
+    pub moss_format: Option<String>,
     #[serde(default)]
     pub gbc: Option<super::tagger::gbc::GbcSettings>,
     pub input_path: String,
@@ -73,13 +75,26 @@ pub struct TagRefineOptions {
     /// 仅 JSON：只补写自然语言字段，不应用回复中的标签更改。
     #[serde(default)]
     pub nl_only: bool,
-    /// 辅助打标的调优阶段：标签从本地打标的草稿读（见 `hybrid::source_path`），
+    /// 混合打标的调优阶段：标签从本地打标的草稿读（见 `hybrid::source_path`），
     /// 草稿读过之后无论成败都删除
     #[serde(default)]
     pub hybrid_mode: bool,
-    /// 仅辅助打标：不覆盖已有的 txt/json 标签文件，调优期间才出现的也不覆盖
+    /// 仅混合打标：不覆盖已有的 txt/json 标签文件，调优期间才出现的也不覆盖
     #[serde(default)]
     pub skip_existing_labels: bool,
+}
+
+impl TagRefineOptions {
+    fn params(&self) -> ChatParams<'_> {
+        ChatParams {
+            endpoint: &self.api_endpoint,
+            api_key: &self.api_key,
+            model: &self.model_name,
+            temperature: self.temperature,
+            max_tokens: -1,
+            top_p: self.top_p,
+        }
+    }
 }
 
 fn default_file_format() -> String {
@@ -147,7 +162,7 @@ pub async fn start_tag_refining(
     app: tauri::AppHandle,
     options: TagRefineOptions,
 ) -> Result<LlmBatchResult, String> {
-    // 互斥：全局取消标志不允许并发运行（辅助打标与精修页并发会互吞取消）
+    // 互斥：全局取消标志不允许并发运行（混合打标与精修页并发会互吞取消）
     static REFINE_RUNNING: AtomicBool = AtomicBool::new(false);
     let _busy = crate::commands::BusyGuard::acquire(&REFINE_RUNNING, "标签精修")?;
 
@@ -166,7 +181,7 @@ async fn refine_dataset<R: tauri::Runtime>(
 ) -> Result<LlmBatchResult, String> {
     super::begin_run(EVENT);
     let input_dir = PathBuf::from(&options.input_path);
-    // 输入可以是单张图片，辅助打标又固定把输入路径当输出路径传进来。
+    // 输入可以是单张图片，混合打标又固定把输入路径当输出路径传进来。
     // 不取所在目录的话，下面的 create_dir_all 会试图创建一个与图片同名的目录
     let output_dir = crate::commands::dir_of(Path::new(&options.output_path));
 
@@ -184,11 +199,30 @@ async fn refine_dataset<R: tauri::Runtime>(
 
     std::fs::create_dir_all(&output_dir).map_err(|e| format!("创建输出目录失败: {}", e))?;
 
-    let analyzer = if options.gbc.is_some() {
+    let mut moss_skipped = HashMap::new();
+    if let Some(format) = &options.moss_format {
+        if !options.hybrid_mode || options.file_format != "json" || !super::same_path(&input_dir, Path::new(&options.output_path)) {
+            return Err("MOSS 混合打标需要在图片目录输出 JSON".into());
+        }
+        if let Err(error) = moss_output::check_batch(&files, format) {
+            clear_batch_drafts(app, &files);
+            return Err(error);
+        }
+        for image in &files {
+            if options.skip_existing_labels && moss_output::complete(image, format) {
+                moss_skipped.insert(image.clone(), "已有 MOSS 标注");
+            } else if !hybrid::source_path(image, "txt").is_file() {
+                moss_skipped.insert(image.clone(), "无可用的本地标签");
+            }
+        }
+    }
+    let moss_skipped = Arc::new(moss_skipped);
+    let analyzer = if options.gbc.is_some() && moss_skipped.len() < files.len() {
         let (worker_app, config) = (app.clone(), options.clone());
         let skip_existing = options.hybrid_mode && options.skip_existing_labels;
         let cache_only = files.iter().all(|path| path.with_extension("gbc.json").is_file()
-            || (skip_existing && super::tagger::has_labels(path)));
+            || moss_skipped.contains_key(path)
+            || (options.moss_format.is_none() && skip_existing && super::tagger::has_labels(path)));
         match tauri::async_runtime::spawn_blocking(move || super::tagger::gbc::Analyzer::start(&worker_app, &config, &TAG_REFINE_CANCELLED, cache_only)).await.map_err(|e| e.to_string()).and_then(|v| v) {
             Ok(value) => Some(value.into_shared()),
             Err(error) => {
@@ -203,7 +237,7 @@ async fn refine_dataset<R: tauri::Runtime>(
     let action = if options.nl_only {
         "补充自然语言描述"
     } else if options.hybrid_mode {
-        "辅助打标（VLM 调优）"
+        "混合打标（VLM 调优）"
     } else {
         "标签细化"
     };
@@ -236,6 +270,7 @@ async fn refine_dataset<R: tauri::Runtime>(
         &TAG_REFINE_CANCELLED,
         move |file_path| {
             let analyzer = analyzer.clone();
+            let skip_reason = moss_skipped.get(&file_path).copied();
             let (client, options, input_root, output_dir, throttle) = (
                 client.clone(),
                 options.clone(),
@@ -244,6 +279,30 @@ async fn refine_dataset<R: tauri::Runtime>(
                 throttle.clone(),
             );
             async move {
+                if let Some(format) = &options.moss_format {
+                    if let Some(reason) = skip_reason {
+                        return FileResult::Skipped {
+                            filename: super::file_name_lossy(&file_path),
+                            reason: reason.to_string(),
+                        }.into_outcome(true);
+                    }
+                    let request = moss_output::Request {
+                        format,
+                        source: moss_output::Source::Hybrid,
+                        system: "",
+                        prompt: &options.prompt,
+                        params: options.params(),
+                        image_size: options.image_size,
+                        image_detail: &options.image_detail,
+                        trigger: &options.trigger_word,
+                        threshold: options.short_reply_threshold,
+                        skip_existing: options.skip_existing_labels,
+                        cancel: &TAG_REFINE_CANCELLED,
+                    };
+                    let result = request.run(&client, &file_path, &throttle, analyzer).await;
+                    let _ = hybrid::clear_drafts(&file_path);
+                    return result;
+                }
                 process_single_file_with_gbc(
                     &client,
                     &file_path,
@@ -268,7 +327,7 @@ async fn refine_dataset<R: tauri::Runtime>(
     Ok(outcome.finish(app, EVENT, summary, &archive))
 }
 
-/// 辅助打标收尾：本批每张图的草稿都删除，取消后没轮到的图也删（下次运行会重新准备草稿）；
+/// 混合打标收尾：本批每张图的草稿都删除，取消后没轮到的图也删（下次运行会重新准备草稿）；
 /// 删不掉的汇总成一条警告
 fn clear_batch_drafts<R: tauri::Runtime>(app: &tauri::AppHandle<R>, images: &[PathBuf]) {
     let errors: Vec<String> = images
@@ -554,6 +613,31 @@ fn render_json_tags_labeled(data: &serde_json::Value) -> String {
     out
 }
 
+/// 只给视觉模型提供标签和已有描述，保留在文件中的其他元数据不参与打标。
+pub(crate) fn reference_for_moss(data: &serde_json::Value) -> String {
+    let data = if data["tags"].is_object() { &data["tags"] } else { data };
+    // 分类 JSON 也可以用对象记录角色名和变体，只有 ai_output 会改变标签和描述的路径。
+    let layout = if data["ai_output"].is_object() { &FULL_LAYOUT } else { &SIMPLIFIED_LAYOUT };
+    let mut parts = Vec::new();
+    for (label, path) in layout.labeled {
+        if *label == "character" && data["character"].is_object() && !data["ai_output"].is_object() {
+            for key in ["name", "variant"] {
+                let values = field_tags(&data["character"][key]);
+                if !values.is_empty() {
+                    parts.push(format!("character.{key}: {}", values.join(", ")));
+                }
+            }
+            continue;
+        }
+        let values = path_tags(data, path);
+        if !values.is_empty() { parts.push(format!("{label}: {}", values.join(", "))); }
+    }
+    if let Some(nl) = json_get_path(data, layout.nl_path).and_then(|v| v.as_str()) {
+        parts.push(nl.trim().to_owned());
+    }
+    parts.join("\n")
+}
+
 /// 将 LLM 调优结果差量写回 JSON：
 /// 保留的标签留在原字段（保序），被删除的从原字段移除，新增标签追加到通用 tags 数组。
 /// 这样无需重新分类即可保持本地打标器给出的字段归属。
@@ -714,7 +798,7 @@ fn apply_buckets_preserving(data: &mut serde_json::Value, buckets: &TagBuckets) 
 
 /// txt 内容强制以触发词开头（标签列表和自然语言描述一视同仁）。
 /// 幂等：LLM 自己已经按提示词带上了就不重复插入。
-fn ensure_trigger_prefix(content: &str, trigger: &str) -> String {
+pub(crate) fn ensure_trigger_prefix(content: &str, trigger: &str) -> String {
     let t = trigger.trim();
     if t.is_empty() {
         return content.to_string();
@@ -848,7 +932,7 @@ fn split_marker_response(content: &str) -> MarkerResponse<'_> {
 }
 
 /// 处理单个文件：读取图片 + 对应标签 → LLM 细化。
-/// 辅助打标时这张图的草稿读过之后无论成败都删除；删不掉的由整批收尾时再清理并报告
+/// 混合打标时这张图的草稿读过之后无论成败都删除；删不掉的由整批收尾时再清理并报告
 #[cfg(test)]
 async fn process_single_file(
     client: &reqwest::Client,
@@ -897,6 +981,9 @@ async fn refine_single_file(
     let parent = img_path.parent().unwrap_or(Path::new("."));
 
     let skip_existing = options.hybrid_mode && options.skip_existing_labels;
+    if options.file_format == "json" && moss_output::protected_json(img_path) {
+        return FileResult::Skipped { filename, reason: "已有 MOSS 标注".into() };
+    }
     if skip_existing && super::tagger::has_labels(img_path) {
         return FileResult::Skipped {
             filename,
@@ -1169,7 +1256,7 @@ async fn refine_single_file(
     }
 }
 
-/// 写出正式标签。`keep_existing` 时（辅助打标跳过已有标签）不覆盖调优期间出现的标签文件，
+/// 写出正式标签。`keep_existing` 时（混合打标跳过已有标签）不覆盖调优期间出现的标签文件，
 /// 返回 Ok(false)；否则先写临时文件再替换，就地写回时写入中途失败也不会截断原标签
 fn write_label(
     image: &Path,
@@ -1177,6 +1264,9 @@ fn write_label(
     content: &str,
     keep_existing: bool,
 ) -> Result<bool, String> {
+    if output.extension().is_some_and(|ext| ext == "json") && moss_output::protected_json(output) {
+        return Err("已有 MOSS 标注，未覆盖".into());
+    }
     if keep_existing {
         return hybrid::write_final(image, output, content);
     }
@@ -1223,14 +1313,7 @@ async fn refine_tags_with_llm(
         user_text.push_str(&graph);
     }
 
-    let params = ChatParams {
-        endpoint: &options.api_endpoint,
-        api_key: &options.api_key,
-        model: &options.model_name,
-        temperature: options.temperature,
-        max_tokens: -1,
-        top_p: options.top_p,
-    };
+    let params = options.params();
     let reply = llm_client::chat_completion(
         client,
         &params,
@@ -1281,7 +1364,7 @@ async fn refine_tags_with_llm(
 }
 
 /// 把 LLM 的原始回复解析成 (最终标签, nl, 字段归属)。
-/// 优先走标记格式（辅助打标 JSON 模式的默认提示词要求此格式）；
+/// 优先走标记格式（混合打标 JSON 模式的默认提示词要求此格式）；
 /// 无标记时退回旧启发式：多行取最长的含逗号行。
 /// NL 段先于启发式剥离——自然语言长句常含逗号且比标签列表更长，会被启发式误选。
 fn parse_refine_response(
@@ -1909,6 +1992,7 @@ mod e2e_tests {
 
     fn make_options(endpoint: String) -> TagRefineOptions {
         TagRefineOptions {
+            moss_format: None,
             gbc: None,
             input_path: String::new(),
             output_path: String::new(),
@@ -1963,6 +2047,100 @@ mod e2e_tests {
         serde_json::from_value(value).unwrap()
     }
 
+    #[test]
+    fn moss_nested_character_keeps_sibling_tags_and_caption() {
+        let fields = serde_json::json!({"character":{"name":"Mina", "variant":"winter"}, "tags":["smile"],"nl":"A girl."});
+        for data in [&fields, &serde_json::json!({"tags":fields})] {
+            let reference = reference_for_moss(data);
+            for expected in ["Mina", "winter", "smile", "A girl."] {
+                assert!(reference.contains(expected), "{reference}");
+            }
+        }
+        assert!(reference_for_moss(&serde_json::from_str(FIXTURE_JSON).unwrap()).contains("keep me"));
+    }
+
+    #[tokio::test]
+    async fn moss_hybrid_skips_missing_drafts_before_gbc_setup() {
+        let (root, image) = setup_dir("moss_missing_draft");
+        let second = root.join("b.png");
+        std::fs::copy(&image, &second).unwrap();
+        std::fs::write(second.with_extension("json"), moss_output::fixtures::reply("moss_caption").to_string()).unwrap();
+        let server = serve_chat_reply(None, "stop");
+        let mut options = make_options(server.url.clone());
+        options.input_path = root.to_string_lossy().into();
+        options.output_path = options.input_path.clone();
+        options.file_format = "json".into();
+        options.moss_format = Some("moss_caption".into());
+        options.hybrid_mode = true;
+        options.skip_existing_labels = true;
+        options.gbc = Some(moss_output::fixtures::cached_graph(&image));
+        std::fs::remove_file(image.with_extension("gbc.json")).unwrap();
+        let app = tauri::test::mock_app();
+        let events = crate::commands::batch::capture_events(app.handle(), EVENT);
+        let result = refine_dataset(app.handle(), options, client()).await.unwrap();
+        assert_eq!((result.total, result.fail_count, result.warning_count), (2, 0, 0));
+        assert!(server.requests.try_recv().is_err());
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|e| e["message"] == "[跳过] a.png (无可用的本地标签)"));
+        assert!(events.iter().any(|e| e["message"] == "[跳过] b.png (已有 MOSS 标注)"));
+        assert!(!root.join("Fail").exists());
+    }
+
+    #[tokio::test]
+    async fn moss_hybrid_preserves_reference_labels_applies_triggers_and_archives_sidecars() {
+        use moss_output::fixtures::{cached_graph, reply};
+        let _guard = crate::commands::tagger::gbc::TEST_BUSY_LOCK.lock().unwrap();
+        for format in ["moss_caption", "moss_layout"] {
+            for with_gbc in [false, true] {
+                let (root, img) = setup_dir("moss_hybrid");
+                let source = if with_gbc { "json" } else { "txt" };
+                let reference = if with_gbc { r#"{"tags":["shopkeeper"],"nl":"A storefront.","private":"not for the VLM"}"# } else { "shopkeeper" };
+                std::fs::write(img.with_extension(source), reference).unwrap();
+                {
+                    let _lock = crate::commands::tagger::TAGGER_TEST_LOCK.lock().unwrap();
+                    crate::commands::tagger::inference::reset_tagging_cancel();
+                    let prep = hybrid::prepare_sources(&root, false, "json", true).unwrap();
+                    assert_eq!(prep.copied, 1);
+                    assert!(prep.to_convert.is_empty());
+                }
+                let server = serve_chat_reply(Some(&reply(format).to_string()), "stop");
+                let mut opts = make_options(server.url.clone());
+                opts.input_path = root.to_string_lossy().into();
+                opts.output_path = opts.input_path.clone();
+                opts.moss_format = Some(format.into());
+                opts.file_format = "json".into();
+                opts.hybrid_mode = true;
+                opts.skip_existing_labels = true;
+                opts.trigger_word = "my_style".into();
+                if with_gbc { opts.gbc = Some(cached_graph(&img)); }
+                let app = tauri::test::mock_app();
+                let result = refine_dataset(app.handle(), opts, client()).await.unwrap();
+                assert_eq!(result.success_count, 1, "{result:?}");
+                assert_eq!(result.warning_count, 1);
+                let body = server.requests.try_recv().unwrap().json();
+                let prompt = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+                assert!(prompt.contains("shopkeeper") && !prompt.contains("{tags}"));
+                assert_eq!(prompt.contains("A sign outside a shop."), with_gbc);
+                assert_eq!(prompt.contains("A storefront."), with_gbc);
+                assert!(!prompt.contains("not for the VLM"));
+                let ext = if with_gbc { "moss.json" } else { "json" };
+                let saved = std::fs::read_to_string(img.with_extension(ext)).unwrap();
+                let doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                if format == "moss_caption" {
+                    for key in ["long","medium","short"] {
+                        assert!(doc["caption"][key].as_str().unwrap().starts_with("my_style, "));
+                    }
+                } else {
+                    assert_eq!(doc["summary"]["caption"], "my_style, A café sign.");
+                    assert_eq!(doc["items"][0]["text"], "营业中");
+                }
+                assert_eq!(std::fs::read_to_string(img.with_extension(source)).unwrap(), reference);
+                assert_eq!(std::fs::read_to_string(root.join("Warn/a.png").with_extension(ext)).unwrap(), saved);
+                assert!(!hybrid::draft_path(&img,source).exists());
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires env/gbc and the default local detection and embedding models"]
     async fn gbc_hybrid_loads_before_requesting_descriptions() {
@@ -1979,7 +2157,7 @@ mod e2e_tests {
             for path in [&first, &second] {
                 std::fs::write(path.with_extension(format), &source).unwrap();
             }
-            hybrid::prepare_sources(&root, false, format).unwrap();
+            hybrid::prepare_sources(&root, false, format, false).unwrap();
             let server = serve_n(8, move |stream, request, _| {
                 let content = if request.header("x-gbc-request").is_some() {
                     r#"{"detailed_caption":"A violet square.","concise_caption":"A square.","elements":[]}"#
@@ -2056,7 +2234,7 @@ mod e2e_tests {
             let source = if format == "full" { FIXTURE_JSON } else if is_json { r#"{"tags":["smile"],"nl":"old description","custom":true}"# } else { "1girl, smile" };
             let extension = if is_json { "json" } else { "txt" };
             std::fs::write(img.with_extension(extension), source).unwrap();
-            hybrid::prepare_sources(&root, false, extension).unwrap();
+            hybrid::prepare_sources(&root, false, extension, false).unwrap();
             let server = crate::commands::test_support::serve_n(2, move |stream, _, _| {
                 let content = if is_json { "NL: A smiling girl next to a blue cup." } else { "A smiling girl next to a blue cup." };
                 let body = serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string();
@@ -2122,7 +2300,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             ] {
                 let (root, img) = setup_dir("hybrid_nl_only");
                 std::fs::write(img.with_extension("json"), source.to_string()).unwrap();
-                let prepared = hybrid::prepare_sources(&root, false, "json").unwrap();
+                let prepared = hybrid::prepare_sources(&root, false, "json", false).unwrap();
                 assert_eq!((prepared.copied, prepared.unlabeled), (1, 0));
                 let server = serve_chat_reply(Some(reply), "stop");
                 let mut options = nl_only_options(server.url.clone());
@@ -2197,7 +2375,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             for (count, threshold) in [(99, 100), (100, 100), (1, 1), (1, 2), (499, 500), (500, 500)] {
                 let (root, img) = setup_dir("hybrid_short_reply");
                 std::fs::write(img.with_extension(format), source).unwrap();
-                hybrid::prepare_sources(&root, false, format).unwrap();
+                hybrid::prepare_sources(&root, false, format, false).unwrap();
                 let han_count = count.min(49);
                 let text = format!("{}{}", "字".repeat(han_count), "word ".repeat(count - han_count));
                 let reply = if nl_only {
@@ -2292,7 +2470,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
                         image::RgbImage::new(2, 2).save(dir.join("previous.png")).unwrap();
                     }
                     let input = if single { img.clone() } else { root.to_path_buf() };
-                    let prepared = hybrid::prepare_sources(&input, recursive, format).unwrap();
+                    let prepared = hybrid::prepare_sources(&input, recursive, format, false).unwrap();
                     assert_eq!((prepared.copied, prepared.unlabeled), (1, 0));
                     let reply = if nl_only { format!("NL: {text}") } else { text.clone() };
                     let server = serve_chat_reply(Some(&reply), "stop");
@@ -2352,7 +2530,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             ] {
                 let (root, img) = setup_dir("hybrid_nl_missing");
                 std::fs::write(img.with_extension("json"), source).unwrap();
-                hybrid::prepare_sources(&root, false, "json").unwrap();
+                hybrid::prepare_sources(&root, false, "json", false).unwrap();
                 let server = serve_chat_reply(reply, reason);
                 let result = process_single_file(
                     &client(),
@@ -2400,7 +2578,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             ] {
                 let (root, img) = setup_dir("hybrid_reply_classification");
                 std::fs::write(img.with_extension(format), source).unwrap();
-                hybrid::prepare_sources(&root, false, format).unwrap();
+                hybrid::prepare_sources(&root, false, format, false).unwrap();
                 let server = if reason == "http" {
                     serve_status("503 Service Unavailable", "text/plain", b"unavailable".to_vec())
                 } else { serve_chat_reply(text, reason) };
@@ -2483,7 +2661,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             ] {
                 let (root, img) = setup_dir("hybrid_nl_refusal");
                 std::fs::write(img.with_extension("json"), source).unwrap();
-                hybrid::prepare_sources(&root, false, "json").unwrap();
+                hybrid::prepare_sources(&root, false, "json", false).unwrap();
                 let server = serve_chat_reply(reply, reason);
                 let mut options = nl_only_options(server.url.clone());
                 options.input_path = root.to_string_lossy().into_owned();
@@ -2536,7 +2714,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
     async fn nl_only_keeps_explicit_trigger_and_existing_label_skip() {
         let (root, img) = setup_dir("hybrid_nl_trigger");
         std::fs::write(img.with_extension("json"), FIXTURE_JSON).unwrap();
-        hybrid::prepare_sources(&root, false, "json").unwrap();
+        hybrid::prepare_sources(&root, false, "json", false).unwrap();
         let server = serve_chat_reply(Some("NL: A girl smiles."), "stop");
         let mut options = nl_only_options(server.url.clone());
         options.trigger_word = "test_trigger".into();
@@ -2762,7 +2940,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
                     let _lock = crate::commands::tagger::TAGGER_TEST_LOCK.lock().unwrap();
                     crate::commands::tagger::inference::reset_tagging_cancel();
                     let prepared =
-                        crate::commands::tagger::hybrid::prepare_sources(&root, false, format)
+                        crate::commands::tagger::hybrid::prepare_sources(&root, false, format, false)
                             .unwrap();
                     assert_eq!(prepared.copied, 1);
                     assert_eq!(
@@ -2827,7 +3005,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
             {
                 let _lock = crate::commands::tagger::TAGGER_TEST_LOCK.lock().unwrap();
                 crate::commands::tagger::inference::reset_tagging_cancel();
-                assert_eq!(prepare_sources(&root, false, "txt").unwrap().copied, 1);
+                assert_eq!(prepare_sources(&root, false, "txt", false).unwrap().copied, 1);
             }
             let server = serve_chat_reply(Some("COUNT: 1girl\nTAGS: smile"), "stop");
             let mut options = make_options(server.url.clone());
@@ -2866,7 +3044,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
     const EMPTY_FULL: &str = r#"{"fixed":{"quality":"","series":"","artist":""},"character":{"name":"","variant":""},"from_path":{"appearance":[]},"ai_output":{"count":"","appearance":[],"tags":[],"environment":[],"nl":""}}"#;
     const EMPTY_SIMPLE: &str = r#"{"quality":"","series":"","artist":"","character":"","count":"","appearance":[],"tags":[],"environment":[],"nl":""}"#;
 
-    /// 辅助打标里本地标签为空按出错处理：不请求 VLM，不写标签文件，已有的标签原样保留，草稿删除
+    /// 混合打标里本地标签为空按出错处理：不请求 VLM，不写标签文件，已有的标签原样保留，草稿删除
     #[tokio::test]
     async fn hybrid_empty_local_labels_fail_without_requesting_vlm() {
         use crate::commands::tagger::hybrid::draft_path;
@@ -2961,7 +3139,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
         assert!(!draft_path(&img, "txt").exists());
     }
 
-    /// 标签细化页（非辅助打标）遇到空标签文件仍是跳过，不写任何东西
+    /// 标签细化页（非混合打标）遇到空标签文件仍是跳过，不写任何东西
     #[tokio::test]
     async fn empty_label_files_are_skipped_outside_hybrid_mode() {
         for (content, reason) in [("", "标签文件为空"), (" , ", "无有效标签")] {
@@ -3035,7 +3213,7 @@ p.with_suffix('.gbc.json').write_text(json.dumps(g))
         assert_eq!(
             summary,
             [
-                ("info", "找到 2 张图片，1 线程开始辅助打标（VLM 调优）..."),
+                ("info", "找到 2 张图片，1 线程开始混合打标（VLM 调优）..."),
                 ("error", "[错误] a.png: 本地标签为空，已跳过 VLM 打标"),
                 ("success", "[跳过] b.png (无可用的本地标签)"),
                 ("info", "已将 1 个失败文件复制到 Fail/ 文件夹"),

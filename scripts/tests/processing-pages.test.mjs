@@ -124,13 +124,15 @@ test('all page entry points render in every supported language', async () => {
 test('settings retain operational descriptions and the outlined proxy controls', async () => {
   const keys = [
     'monitorRealtime', 'monitorFast', 'monitorDefault', 'monitorSave', 'monitorLow', 'monitorNone',
-    'hybridTaggerToggleDesc', 'gbcGpuAccelToggleDesc', 'proxyLlmDesc', 'proxyDesc', 'proxyNoAuthHint',
+    'gbcGpuAccelToggleDesc', 'proxyLlmDesc', 'proxyDesc', 'proxyNoAuthHint',
     'huggingFaceDesc', 'enableTranslationDesc', 'targetLanguageDesc', 'tagDatabaseDesc', 'deployPythonDesc',
   ];
   try {
     for (const [language, dict] of Object.entries(lib.locales)) {
       await lib.setLanguage(language);
       const html = lib.page('SettingsPage');
+      assert.ok(!html.includes(dict.tagger.hybridTab));
+      assert.ok(lib.page('TaggerPage').includes(dict.tagger.hybridTab));
       for (const key of keys) {
         assert.equal(typeof dict.settings[key], 'string', `${language}: ${key}`);
         const escaped = dict.settings[key].replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#x27;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');

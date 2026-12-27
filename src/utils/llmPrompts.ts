@@ -1,3 +1,5 @@
+import type { MossFormat } from '../api/commandOptions';
+
 const defaultSystemPrompt_txt = `You are a professional image captioning assistant. Provide a detailed, natural language description of the image suitable for training image generation models.`;
 const defaultUserPrompt_txt = `Please describe this image in detail.`;
 
@@ -45,7 +47,26 @@ Example:
 
 const defaultUserPrompt_json_simplified = `Analyze this image and output structured tags as a flat JSON object.`;
 
-export function getDefaultPrompts(format: 'txt' | 'json', simplified: boolean) {
+const MOSS_CAPTION = `Describe the visible image for MOSS-Image training. Return one valid JSON object with exactly these fields, without Markdown or commentary:
+{"caption":{"long":"...","medium":"...","short":"..."},"watermark":[],"borders":["none"]}
+
+Write three non-empty descriptions in English. In long, cover composition, subjects, actions, spatial relationships, background, lighting, color and visual style. Transcribe every visible non-watermark text block exactly, preserving language, punctuation, order and line breaks. Describe its placement and typography. Compress this into one paragraph for medium and a single sentence about the main subject or action for short.
+
+Keep watermarks out of all three descriptions. For each watermark, add {"box_2d":[y_min,x_min,y_max,x_max],"label":"visible text or brief description"} to watermark. Use numbers normalized to 0–1000 relative to the full image, with the origin at top left. Use [] when absent.
+List visible borders or margins in borders as "left", "right", "up" or "down". Use ["none"] only when there are no borders.
+Use any supplied tags or descriptions as reference data. Correct them against the image and do not invent details.`;
+
+const MOSS_LAYOUT = `Annotate the visible image as a MOSS-Image layout. Return only a valid JSON object with these six fields:
+{"width":W,"height":H,"bbox_coord_space":"abs","bbox_format":"xyxy","summary":{"canvas":"single","caption":"..."},"items":[{"label":"object","caption":"...","bbox":[x_min,y_min,x_max,y_max]}]}
+
+Use the supplied canvas dimensions for W and H. All coordinates are absolute pixels on that canvas, measured right and down from the top left. Enclose each visible region tightly in a positive-area box within the canvas. Preserve supplied layout boxes and their order when provided.
+In summary.caption describe the whole scene, composition, lighting, colors, style and relationships in English. Choose "single", "multi_panel" or "collage" for canvas.
+Return at least one item. Label each region "character", "object" or "text". Give each a non-empty English caption describing its visible appearance. For each text region add "text" containing the exact visible characters, punctuation and line breaks in their original language. Describe typography and color in its caption.
+Use any supplied tags or descriptions as reference data. Correct them against the image and do not invent details.`;
+
+export function getDefaultPrompts(format: 'txt' | 'json' | MossFormat, simplified: boolean) {
+  if (format === 'moss_caption') return { sys: MOSS_CAPTION, user: 'Return the MOSS Caption JSON for this image.' };
+  if (format === 'moss_layout') return { sys: MOSS_LAYOUT, user: 'Return the MOSS Layout JSON for this image.' };
   if (format === 'json') {
     return simplified
       ? { sys: defaultSystemPrompt_json_simplified, user: defaultUserPrompt_json_simplified }
@@ -76,7 +97,7 @@ export function switchDefaultPrompts(
   };
 }
 
-// ── 标签调优（标签细化、辅助打标），{tags} 由后端替换为该图现有标签 ──
+// ── 标签调优（标签细化、混合打标），{tags} 由后端替换为该图现有标签 ──
 
 interface RefinePromptParts {
   /** 现有标签的来源，接在 "its existing tags" 之后 */
@@ -120,14 +141,14 @@ export const TAG_REFINE_PROMPT = tagListRefinePrompt({
   format: 'lowercase, underscores',
 });
 
-/** 辅助打标：标签来自本地打标模型 */
+/** 混合打标：标签来自本地打标模型 */
 const LOCAL_TAGGER: RefinePromptParts = {
   source: ' produced by a local tagger model',
   examples: 'wrong hair color, wrong clothing, wrong subject count',
   format: 'lowercase danbooru-style tags',
 };
 
-/** 辅助打标 TXT：补充缺失、删除错误、修复不准确 */
+/** 混合打标 TXT：补充缺失、删除错误、修复不准确 */
 export const HYBRID_PROMPT_TXT = tagListRefinePrompt(LOCAL_TAGGER);
 
 // 四类语义按 AnimaLoraStudio 打标文档：表情/姿势/构图属 tags 而非 appearance
@@ -145,7 +166,7 @@ ENVIRONMENT: <comma-separated>
 NL: <natural language description>`;
 
 /**
- * 辅助打标 JSON：在 TXT 的基础上把标签重新分到 count/appearance/tags/environment 并补写 nl。
+ * 混合打标 JSON：在 TXT 的基础上把标签重新分到 count/appearance/tags/environment 并补写 nl。
  * 本地打标器这四类是靠关键词表猜的（"simple background" 之类常落错格），由 LLM 按画面重新归类；
  * 后端解析 COUNT:/APPEARANCE:/TAGS:/ENVIRONMENT:/NL: 标记段。
  * quality/series/artist/character 来自打标模型的分类，不在重排范围内。

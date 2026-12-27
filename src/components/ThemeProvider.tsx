@@ -10,9 +10,6 @@ interface AppSettingsContextType {
   monitorInterval: number;
   setMonitorInterval: (ms: number) => void;
   cycleThemeWithRipple: (x: number, y: number) => void;
-  /** 实验性功能：辅助打标是否显示在图片打标标签页中 */
-  hybridTaggerEnabled: boolean;
-  setHybridTaggerEnabled: (on: boolean) => void;
   /** 实验性功能：GBC 本地模型的 CUDA GPU 加速（TF32 / BF16 / Windows Triton） */
   gbcGpuAccelEnabled: boolean;
   setGbcGpuAccelEnabled: (on: boolean) => void;
@@ -25,7 +22,6 @@ const AppSettingsContext = createContext<AppSettingsContextType>({
   mode: 'light', resolved: 'light',
   monitorInterval: 0, setMonitorInterval: () => {},
   cycleThemeWithRipple: () => {},
-  hybridTaggerEnabled: false, setHybridTaggerEnabled: () => {},
   gbcGpuAccelEnabled: false, setGbcGpuAccelEnabled: () => {},
   updateInfo: null, setUpdateInfo: () => {},
 });
@@ -45,10 +41,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   });
 
   // 实验性功能开关：默认关闭（测试版功能按需启用）
-  const [hybridTaggerEnabled, setHybridTaggerEnabledRaw] = useState<boolean>(() => {
-    return localStorage.getItem('hybrid_tagger_enabled') === '1';
-  });
-
   const [gbcGpuAccelEnabled, setGbcGpuAccelEnabledRaw] = useState<boolean>(() => {
     return localStorage.getItem('gbc_gpu_accel_enabled') === '1';
   });
@@ -77,11 +69,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setSystemStatsInterval(monitorInterval);
   }, [monitorInterval]);
-
-  const setHybridTaggerEnabled = (on: boolean) => {
-    setHybridTaggerEnabledRaw(on);
-    localStorage.setItem('hybrid_tagger_enabled', on ? '1' : '0');
-  };
 
   const setGbcGpuAccelEnabled = (on: boolean) => {
     setGbcGpuAccelEnabledRaw(on);
@@ -145,8 +132,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       monitorInterval,
       setMonitorInterval,
       cycleThemeWithRipple,
-      hybridTaggerEnabled,
-      setHybridTaggerEnabled,
       gbcGpuAccelEnabled,
       setGbcGpuAccelEnabled,
       updateInfo,

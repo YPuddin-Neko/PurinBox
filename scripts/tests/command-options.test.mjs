@@ -112,6 +112,29 @@ test('tagger keeps known categories once and drops removed fields', () => {
   assert.deepEqual(api.buildTaggerOptions(io).enabled_categories, ['general', 'character']);
 });
 
+test('MOSS selections send JSON and matching prompts without changing ordinary VLM and local tagging', () => {
+  const llmApi = { api_endpoint: 'http://localhost/v1', api_key: 'k' };
+  for (const [format, schema] of [
+    ['moss_caption', /"long".*"medium".*"short".*"watermark".*"borders"/],
+    ['moss_layout', /"bbox_coord_space":"abs".*"bbox_format":"xyxy".*"summary".*"items"/],
+  ]) {
+    const settings = { moss_format: format, json_simplified: true };
+    const result = api.buildLlmTaggerOptions(io, llmApi, settings);
+    assert.equal(result.output_format, 'json');
+    assert.equal(result.json_simplified, false);
+    assert.equal(result.moss_format, format);
+    assert.match(result.system_prompt, schema);
+    assert.doesNotMatch(result.system_prompt, /ai_output|\{tags\}/);
+    const edited = api.buildLlmTaggerOptions(io, llmApi, { ...settings, system_prompt: 'custom', user_prompt: 'request' });
+    assert.equal(edited.system_prompt, 'custom');
+    assert.equal(edited.user_prompt, 'request');
+    assert.equal('moss_format' in api.buildTaggerOptions(io, settings), false);
+  }
+  for (const moss_format of [undefined, 'invalid']) {
+    assert.deepEqual(api.buildLlmTaggerOptions(io, llmApi, { moss_format }), api.buildLlmTaggerOptions(io, llmApi));
+  }
+});
+
 test('VLM tagging uses the page defaults, omits top_p unless set, and fills prompts by format', () => {
   const llmApi = { api_endpoint: 'http://localhost/v1', api_key: 'k' };
   const options = api.buildLlmTaggerOptions(io, llmApi, { model_name: 'm', output_format: 'json', json_simplified: true });

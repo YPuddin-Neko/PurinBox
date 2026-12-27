@@ -177,8 +177,6 @@ export default function SettingsPage() {
   const {
     monitorInterval,
     setMonitorInterval,
-    hybridTaggerEnabled,
-    setHybridTaggerEnabled,
     gbcGpuAccelEnabled,
     setGbcGpuAccelEnabled,
     updateInfo,
@@ -548,30 +546,11 @@ export default function SettingsPage() {
           {/* Experimental Features */}
           <div className="tool-panel">
             <PanelHeader icon={FlaskConical} color="#fbbf24" title={t('settings.experimental')} />
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {[
-                {
-                  enabled: hybridTaggerEnabled,
-                  setEnabled: setHybridTaggerEnabled,
-                  title: t('settings.hybridTaggerToggle'),
-                  desc: t('settings.hybridTaggerToggleDesc'),
-                },
-                {
-                  enabled: gbcGpuAccelEnabled,
-                  setEnabled: setGbcGpuAccelEnabled,
-                  title: t('settings.gbcGpuAccelToggle'),
-                  desc: t('settings.gbcGpuAccelToggleDesc'),
-                },
-              ].map((feature) => (
-                <SwitchRow key={feature.title} label={feature.title} checked={feature.enabled} onChange={feature.setEnabled}
-                  description={feature.desc} descriptionStyle={{ fontSize: 11, marginTop: 3, lineHeight: 1.6 }}
-                  style={{ gap: 16 }} labelStyle={{ fontWeight: 600 }}>
-                  <span className="beta-badge settings-beta-badge">
-                    Beta
-                  </span>
-                </SwitchRow>
-              ))}
-            </div>
+            <SwitchRow label={t('settings.gbcGpuAccelToggle')} checked={gbcGpuAccelEnabled} onChange={setGbcGpuAccelEnabled}
+              description={t('settings.gbcGpuAccelToggleDesc')} descriptionStyle={{ fontSize: 11, marginTop: 3, lineHeight: 1.6 }}
+              style={{ gap: 16 }} labelStyle={{ fontWeight: 600 }}>
+              <span className="beta-badge settings-beta-badge">Beta</span>
+            </SwitchRow>
           </div>
 
           {/* Proxy */}

@@ -17,6 +17,15 @@ const text = (v: unknown) => typeof v === 'string' ? v.trim() : '';
 export function bboxRegions(document: unknown): BboxRegion[] {
   const root = object(document);
   if (!root) return [];
+  if (object(root.caption) && Array.isArray(root.watermark)) {
+    return root.watermark.flatMap((value: unknown, index: number) => {
+      const mark = object(value);
+      if (!mark || !Array.isArray(mark.box_2d) || mark.box_2d.length !== 4) return [];
+      const [top, left, bottom, right] = mark.box_2d;
+      const coords = box([left, top, right, bottom], 1000, 1000);
+      return coords ? [{ id: String(index), label: text(mark.label), box: coords, color: regionColor(index), nested: false }] : [];
+    });
+  }
   const graph = object(root.graph) ?? root;
   if (Array.isArray(graph.vertices)) {
     const vertices = graph.vertices.map(object).filter((v): v is Record<string, any> => v !== null);

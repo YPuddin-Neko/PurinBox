@@ -391,12 +391,17 @@ fn image_data_url(path: &Path, max_side: u32) -> Result<String, String> {
     } else {
         DEFAULT_IMAGE_MAX_SIDE
     };
-    let img = image::ImageReader::open(path)
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)
         .map_err(|e| format!("读取图片失败: {}", e))?
         .with_guessed_format()
         .map_err(|e| format!("无法识别图片格式: {}", e))?
-        .decode()
+        .into_decoder()
         .map_err(|e| format!("无法解码图片: {}", e))?;
+    let orientation = decoder.orientation().map_err(|e| format!("无法读取图片方向: {}", e))?;
+    let mut img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("无法解码图片: {}", e))?;
+    img.apply_orientation(orientation);
 
     let img = if img.width() > max_side || img.height() > max_side {
         img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3)
@@ -900,6 +905,24 @@ mod tests {
             image::ImageFormat::Jpeg
         );
         image::load_from_memory(&bytes).unwrap()
+    }
+
+    #[test]
+    fn vlm_preview_matches_oriented_layout_canvas() {
+        let dir = TempDir::new("moss_exif");
+        let path = dir.join("rotated.jpg");
+        image::RgbImage::new(64, 32).save(&path).unwrap();
+        let jpeg = std::fs::read(&path).unwrap();
+        let mut rotated = jpeg[..2].to_vec();
+        // JPEG APP1，EXIF Orientation = 6（顺时针 90°）。
+        rotated.extend_from_slice(&[0xff, 0xe1, 0, 34]);
+        rotated.extend_from_slice(b"Exif\0\0II");
+        rotated.extend_from_slice(&[42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        rotated.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&path, rotated).unwrap();
+        let img = decode_data_url(&image_data_url(&path, 16).unwrap());
+        assert_eq!((img.width(), img.height()), (8, 16));
+        assert_eq!(crate::commands::tagger::gbc::image_oriented_size(&path).unwrap(), (32, 64));
     }
 
     /// 扩展名写错的透明 PNG：按内容识别、等比缩小、透明区拍成白色

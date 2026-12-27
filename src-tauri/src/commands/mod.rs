@@ -40,6 +40,7 @@ pub mod sd_metadata;
 pub mod sd_metadata_edit;
 pub mod tag_db;
 pub mod tag_manager;
+pub mod moss;
 pub mod tag_refine;
 pub mod tag_sort;
 pub(crate) mod tag_text;
@@ -275,7 +276,7 @@ pub(crate) fn is_supported_image_file(path: &Path) -> bool {
 /// 兼容 `Fail`、`Warn`、`_errors` 和 `_warnings` 目录。
 const ARTIFACT_DIR_NAMES: [&str; 4] = ["Fail", "Warn", "_errors", "_warnings"];
 
-pub(crate) const TAG_SIDECAR_EXTS: &[&str] = &["txt", "json", "caption"];
+pub(crate) const TAG_SIDECAR_EXTS: &[&str] = &["txt", "json", "caption", "moss.json"];
 
 /// 图片的同名标签文件 `(扩展名, 路径)`，扩展名按 `TAG_SIDECAR_EXTS` 的顺序。只拼路径，不检查是否存在
 pub(crate) fn tag_sidecars(path: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
@@ -1540,6 +1541,7 @@ mod helper_tests {
                 ("txt", PathBuf::from("/data/sub/a.b.txt")),
                 ("json", PathBuf::from("/data/sub/a.b.json")),
                 ("caption", PathBuf::from("/data/sub/a.b.caption")),
+                ("moss.json", PathBuf::from("/data/sub/a.b.moss.json")),
             ]
         );
     }

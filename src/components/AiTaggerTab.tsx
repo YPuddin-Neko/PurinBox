@@ -5,7 +5,7 @@ import { taggerDownloadLog } from '../hooks/useTaggerDownloadLog';
 import { TaggerCategoryGrid, ThresholdSliders } from './TaggerControls';
 import DeviceToggle from './ui/DeviceToggle';
 import NumberInput from './ui/NumberInput';
-import { JSON_APPEND_FIELDS, isTaggerCategory, splitOutputFormat, type TagOutputChoice } from '../utils/taggerOptions';
+import { JSON_APPEND_FIELDS, isTaggerCategory, tagOutputOptions, splitOutputFormat, type TagOutputChoice } from '../utils/taggerOptions';
 import { JSON_APPEND_FIELD_KEYS, buildTaggerOptions, isOneOf, type JsonAppendField, type TagFileFormat } from '../api/commandOptions';
 import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -352,11 +352,7 @@ export default function AiTaggerTab() {
                   setOutputFormat(output_format);
                   if (output_format === 'json') setJsonSimplified(json_simplified);
                 }}
-                options={[
-                  { value: 'txt', label: '.txt' },
-                  { value: 'json', label: `.json (${t('aiTagger.fullFormat')})` },
-                  { value: 'json_simplified', label: `.json (${t('aiTagger.simplified')})` },
-                ] satisfies { value: TagOutputChoice; label: string }[]} compact />
+                options={tagOutputOptions(t, 'local')} compact />
             </div>
             <div>
               <label className="form-label" style={{ fontSize: 11, marginBottom: 4 }}>{t('aiTagger.existingTagsAction')}</label>

@@ -1,13 +1,11 @@
 import type { LlmSampling } from '../components/LlmSamplingFields';
-import { IMAGE_DETAILS, SHORT_REPLY_THRESHOLD, isOneOf } from '../api/commandOptions';
-import type { TagOutputChoice } from './taggerOptions';
+import { IMAGE_DETAILS, MOSS_FORMATS, SHORT_REPLY_THRESHOLD, isOneOf } from '../api/commandOptions';
+import { TAG_OUTPUT_CHOICES, type TagOutputChoice } from './taggerOptions';
 import { storedCount, storedNumber, type HybridSettings } from './hybridSettings';
 import {
   HYBRID_PROMPT_DETAILED_CAPTION, HYBRID_PROMPT_JSON, HYBRID_PROMPT_NL_ONLY,
-  HYBRID_PROMPT_SORT_ONLY, HYBRID_PROMPT_TXT,
+  HYBRID_PROMPT_SORT_ONLY, HYBRID_PROMPT_TXT, getDefaultPrompts,
 } from './llmPrompts';
-
-const OUTPUT_CHOICES: readonly TagOutputChoice[] = ['txt', 'json', 'json_simplified'];
 
 export interface HybridPromptMode {
   captionMode?: boolean;
@@ -31,11 +29,18 @@ export interface HybridPromptPreset extends Partial<HybridVlmValues>, HybridProm
   prompt: string;
 }
 
-export const defaultHybridPrompt = (format: TagOutputChoice) => format === 'txt' ? HYBRID_PROMPT_TXT : HYBRID_PROMPT_JSON;
+export const defaultHybridPresetId = (format: TagOutputChoice) => isOneOf(MOSS_FORMATS, format) ? `builtin_${format}` : 'builtin_full';
+
+export function defaultHybridPrompt(format: TagOutputChoice) {
+  if (isOneOf(MOSS_FORMATS, format)) return `${getDefaultPrompts(format, false).sys}\n\nReference tags: {tags}`;
+  return format === 'txt' ? HYBRID_PROMPT_TXT : HYBRID_PROMPT_JSON;
+}
 
 export function hybridBuiltinPreset(id: string, format: TagOutputChoice) {
   switch (id) {
-    case 'builtin_full': return { id, prompt: defaultHybridPrompt(format) };
+    case 'builtin_full': return { id, prompt: defaultHybridPrompt(isOneOf(MOSS_FORMATS, format) ? 'json' : format) };
+    case 'builtin_moss_caption': return { id, prompt: defaultHybridPrompt('moss_caption'), outputFormat: 'moss_caption' as const };
+    case 'builtin_moss_layout': return { id, prompt: defaultHybridPrompt('moss_layout'), outputFormat: 'moss_layout' as const };
     case 'builtin_sort': return { id, prompt: HYBRID_PROMPT_SORT_ONLY, preserveTags: true };
     case 'builtin_nl': return { id, prompt: HYBRID_PROMPT_NL_ONLY, nlOnly: true };
     case 'builtin_caption': return { id, prompt: HYBRID_PROMPT_DETAILED_CAPTION, captionMode: true };
@@ -45,8 +50,26 @@ export function hybridBuiltinPreset(id: string, format: TagOutputChoice) {
 
 export function compatibleHybridFormat(mode: HybridPromptMode, format: TagOutputChoice): TagOutputChoice {
   if (mode.captionMode) return 'txt';
-  if ((mode.nlOnly || mode.preserveTags) && format === 'txt') return 'json';
+  if ((mode.nlOnly || mode.preserveTags) && format !== 'json' && format !== 'json_simplified') return 'json';
   return format;
+}
+
+// 完整和简化 JSON 共用提示词。TXT 标签与自然语言由不同预设区分。
+export const hybridPromptKey = (id: string, format: TagOutputChoice) =>
+  `${id}:${format === 'json_simplified' ? 'json' : format}`;
+
+export function selectHybridOutput(
+  choice: TagOutputChoice | 'txt_caption', current: HybridPromptPreset | undefined,
+  format: TagOutputChoice, prompt: string, edits: Record<string, string>,
+) {
+  const outputFormat = choice === 'txt_caption' ? 'txt' : choice;
+  const keep = current && choice !== 'txt_caption' && !current.captionMode
+    && !isOneOf(MOSS_FORMATS, format) && !isOneOf(MOSS_FORMATS, outputFormat)
+    && compatibleHybridFormat(current, outputFormat) === outputFormat;
+  const presetId = keep ? current.id : choice === 'txt_caption' ? 'builtin_caption' : defaultHybridPresetId(outputFormat);
+  const next = keep && prompt !== HYBRID_PROMPT_TXT && prompt !== HYBRID_PROMPT_JSON
+    ? prompt : choice === 'txt_caption' ? HYBRID_PROMPT_DETAILED_CAPTION : defaultHybridPrompt(outputFormat);
+  return { outputFormat, presetId, prompt: edits[hybridPromptKey(presetId, outputFormat)] ?? next };
 }
 
 export function parseHybridPresets(raw: string | null): HybridPromptPreset[] {
@@ -64,7 +87,8 @@ const bounded = (value: unknown, fallback: number, min: number, max: number) =>
 
 export function applyHybridPreset(preset: HybridPromptPreset, current: HybridVlmValues, preferExisting: boolean): HybridVlmValues {
   const sampling = preset.sampling;
-  const format = isOneOf(OUTPUT_CHOICES, preset.outputFormat) ? preset.outputFormat : current.outputFormat;
+  const format = isOneOf(TAG_OUTPUT_CHOICES, preset.outputFormat) ? preset.outputFormat
+    : isOneOf(MOSS_FORMATS, current.outputFormat) ? 'json' : current.outputFormat;
   return {
     gbcEnabled: typeof preset.gbcEnabled === 'boolean' ? preset.gbcEnabled : current.gbcEnabled ?? false,
     prompt: preset.prompt,
@@ -98,9 +122,14 @@ export function saveHybridPreset(
 }
 
 export function restoreHybridSelection(saved: HybridSettings, presets: HybridPromptPreset[]) {
-  const format = isOneOf(OUTPUT_CHOICES, saved.outputFormat) ? saved.outputFormat : 'txt';
-  const preset = presets.find(p => p.id === saved.presetId) ?? hybridBuiltinPreset(saved.presetId ?? 'builtin_full', format);
-  if (!preset) return { presetId: 'builtin_full', outputFormat: format, prompt: defaultHybridPrompt(format) };
+  const format = isOneOf(TAG_OUTPUT_CHOICES, saved.outputFormat) ? saved.outputFormat : 'txt';
+  const preset = presets.find(p => p.id === saved.presetId) ?? hybridBuiltinPreset(saved.presetId ?? defaultHybridPresetId(format), format);
+  if (!preset || (isOneOf(MOSS_FORMATS, format) && preset.outputFormat !== format)) {
+    return { presetId: defaultHybridPresetId(format), outputFormat: format, prompt: defaultHybridPrompt(format) };
+  }
+  if (isOneOf(MOSS_FORMATS, preset.outputFormat) && preset.outputFormat !== format) {
+    return { presetId: preset.id, outputFormat: preset.outputFormat, prompt: preset.prompt };
+  }
   const outputFormat = compatibleHybridFormat(preset, format);
   // 恢复编辑中的提示词和参数，不用预设快照覆盖上次未另存的调整。
   return { presetId: preset.id, outputFormat, prompt: typeof saved.prompt === 'string' ? saved.prompt : preset.prompt };

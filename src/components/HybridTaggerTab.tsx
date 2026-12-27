@@ -26,21 +26,19 @@ import { useTaggerDownloadLog } from '../hooks/useTaggerDownloadLog';
 import { useBatchRunStats } from '../hooks/useBatchRunStats';
 import { settledTaskStatus } from '../hooks/useBatchTask';
 import { useLlmApiConfig } from '../hooks/useLlmApiConfig';
-import { isTaggerCategory, splitOutputFormat, toIntervalMs, type TagOutputChoice } from '../utils/taggerOptions';
+import { TAG_OUTPUT_CHOICES, isTaggerCategory, tagOutputOptions, splitOutputFormat, toIntervalMs, type TagOutputChoice } from '../utils/taggerOptions';
 import { initialSkipExisting, loadHybridSettings, saveHybridSettings, storedCount, storedNumber, storedTimeout } from '../utils/hybridSettings';
 import {
-  applyHybridPreset, compatibleHybridFormat, defaultHybridPrompt, hybridBuiltinPreset, parseHybridPresets,
+  applyHybridPreset, hybridBuiltinPreset, hybridPromptKey, parseHybridPresets, selectHybridOutput,
   restoreHybridSelection, saveHybridPreset, type HybridPromptPreset, type HybridVlmValues,
 } from '../utils/hybridPresets';
-import { HYBRID_PROMPT_JSON, HYBRID_PROMPT_TXT, applyTriggerWord } from '../utils/llmPrompts';
+import { applyTriggerWord } from '../utils/llmPrompts';
 import {
   IMAGE_DETAILS, REQUEST_TIMEOUT_SEC, SHORT_REPLY_THRESHOLD, buildTaggerOptions, isOneOf,
   type PrepareHybridTagsOptions, type ProcessResult, type TagRefineOptions,
 } from '../api/commandOptions';
 
 type Phase = '' | 'converting' | 'tagging' | 'refining';
-
-const OUTPUT_CHOICES: readonly TagOutputChoice[] = ['txt', 'json', 'json_simplified'];
 
 const MAX_CONCURRENCY = 16;
 const U32_MAX = 0xffffffff;
@@ -100,6 +98,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
   const api = useLlmApiConfig({ initialModelName: sv.modelName });
   const [prompt, setPrompt] = useState(restored.prompt);
   const [presetId, setPresetId] = useState(restored.presetId);
+  const editedPrompts = useRef(sv.editedPrompts ?? {});
   const [shortReplyThreshold, setShortReplyThreshold] = useState(() =>
     storedCount(sv.shortReplyThreshold, SHORT_REPLY_THRESHOLD.default, SHORT_REPLY_THRESHOLD.max));
   const [requestTimeoutSec, setRequestTimeoutSec] = useState(() =>
@@ -154,7 +153,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
       shortReplyThreshold: String(shortReplyThreshold),
       requestTimeoutSec: String(requestTimeoutSec),
       imageDetail: sampling.imageDetail, concurrency: String(sampling.concurrency), intervalSec: String(sampling.intervalSec),
-      outputFormat, presetId, prompt, gbcEnabled,
+      outputFormat, presetId, prompt, gbcEnabled, editedPrompts: editedPrompts.current,
     });
   }, [selectedModel, genTh, charTh, useGpu, replaceUnderscore, escapeParentheses, preferExisting, skipExisting,
     enabledCats, api.modelName, sampling, outputFormat, shortReplyThreshold, requestTimeoutSec, presetId, prompt, gbcEnabled]);
@@ -186,6 +185,8 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
   useTaggerDownloadLog(() => phaseRef.current === 'converting' || phaseRef.current === 'tagging', taskLogs);
 
   const isJson = outputFormat !== 'txt';
+  const output = splitOutputFormat(outputFormat);
+  const mossFormat = output.moss_format;
 
   // 内置预设随输出格式变化：完整调优在 txt 下只调标签（txt 没有 nl 字段），JSON 下兼补 nl；
   // 归类字段与仅补 nl 依赖 JSON 的字段结构，详细自然语言打标只用于 txt
@@ -197,6 +198,8 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
       builtin('builtin_nl', t('hybridTagger.presetNlOnly')),
     ] : []),
     ...(!isJson ? [builtin('builtin_caption', t('hybridTagger.presetDetailedCaption'))] : []),
+    builtin('builtin_moss_caption', t('hybridTagger.presetMossCaption')),
+    builtin('builtin_moss_layout', t('hybridTagger.presetMossLayout')),
   ];
   const allPresets = [...builtinPresets, ...customPresets];
   const isCustomPreset = customPresets.some(p => p.id === presetId);
@@ -206,18 +209,29 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
   const nlOnly = !!activePreset?.nlOnly;
   const supportsNaturalLanguage = captionMode || (isJson && !preserveTags);
   const refineWithGbc = gbcEnabled && supportsNaturalLanguage;
+  const gbcLabel = mossFormat === 'moss_layout' ? t('gbc.enhanceLayout') : t('gbc.enhance');
   const canStart = !!inputPath && !!selectedModel && api.ready && enabledCats.size > 0;
 
   const vlmValues: HybridVlmValues = { prompt, triggerWord, shortReplyThreshold, sampling, outputFormat, skipExisting, gbcEnabled };
 
-  const applyPreset = (id: string) => {
+  const outputChoice = captionMode ? 'txt_caption' : outputFormat;
+  const rememberPrompt = () => {
+    const key = hybridPromptKey(presetId, outputFormat);
+    if (prompt === activePreset?.prompt) delete editedPrompts.current[key];
+    else editedPrompts.current[key] = prompt;
+  };
+
+  const applyPreset = (id: string, reset = false) => {
     if (processing) return;
     const preset = allPresets.find(p => p.id === id);
     if (!preset) return;
+    rememberPrompt();
     const next = applyHybridPreset(preset, vlmValues, preferExisting);
+    const key = hybridPromptKey(id, next.outputFormat);
+    if (reset) delete editedPrompts.current[key];
     setPresetId(id);
     setGbcEnabled(next.gbcEnabled ?? false);
-    setPrompt(next.prompt);
+    setPrompt(editedPrompts.current[key] ?? next.prompt);
     setTriggerWord(next.triggerWord);
     setShortReplyThreshold(next.shortReplyThreshold);
     setSampling(next.sampling);
@@ -242,32 +256,33 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
     const existing = customPresets.find(p => p.name === name);
     const id = existing ? existing.id : `u_${Date.now()}`;
     if (!persistPresets(saveHybridPreset(customPresets, name, id, vlmValues, { captionMode, preserveTags, nlOnly }))) return;
+    delete editedPrompts.current[hybridPromptKey(id, outputFormat)];
     setPresetId(id);
     setShowSaveModal(false);
     setNewPresetName('');
   };
 
+  const changeOutput = (value: TagOutputChoice | 'txt_caption', current?: HybridPromptPreset) => {
+    const next = selectHybridOutput(value, current, outputFormat, prompt, editedPrompts.current);
+    setOutputFormat(next.outputFormat);
+    setPresetId(next.presetId);
+    setPrompt(next.prompt);
+  };
+
   const handleDeletePreset = () => {
     if (processing) return;
     if (!persistPresets(customPresets.filter(p => p.id !== presetId))) return;
-    setPresetId('builtin_full');
-    setPrompt(defaultHybridPrompt(outputFormat));
+    for (const key of Object.keys(editedPrompts.current)) {
+      if (key.startsWith(presetId + ':')) delete editedPrompts.current[key];
+    }
+    changeOutput(outputChoice);
   };
 
-  // 切换输出格式时联动默认提示词（JSON 模式要求标记格式以补写 nl 字段）；
-  // 格式与模式兼容时保留用户编辑的提示词。
   const handleFormatChange = (value: string) => {
-    if (processing || !isOneOf(OUTPUT_CHOICES, value)) return;
-    setOutputFormat(value);
-    // 内置和自定义预设都不能把 JSON 专用模式用于 TXT，反之亦然。
-    if (activePreset && compatibleHybridFormat(activePreset, value) !== value) {
-      setPresetId('builtin_full');
-      setPrompt(defaultHybridPrompt(value));
-      return;
-    }
-    if (presetId === 'builtin_full') {
-      setPrompt(prev => prev === HYBRID_PROMPT_TXT || prev === HYBRID_PROMPT_JSON ? defaultHybridPrompt(value) : prev);
-    }
+    if (processing || value === outputChoice) return;
+    if (value !== 'txt_caption' && !isOneOf(TAG_OUTPUT_CHOICES, value)) return;
+    rememberPrompt();
+    changeOutput(value, activePreset);
   };
 
   const enterPhase = (next: Exclude<Phase, ''>, message: string) => {
@@ -303,15 +318,16 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
     taskLogs.setInitialLog();
 
     try {
-      // 复用的已有标签先准备成中间文件；两个选项都开启时有标签的图整张跳过，不用准备
-      if (preferExisting && !skipExisting) {
+      // MOSS 的输入可以是普通标签，仅同类 MOSS 成品满足跳过条件。
+      if (preferExisting && (!skipExisting || mossFormat)) {
         enterPhase('converting', t('hybridTagger.phaseConverting'));
         count(await invoke('prepare_hybrid_tags', {
           options: {
             input_path: inputPath,
             model_id: selectedModel,
-            file_format: isJson ? 'json' : 'txt',
-            json_simplified: outputFormat === 'json_simplified',
+            file_format: output.output_format,
+            json_simplified: output.json_simplified,
+            ...(mossFormat && { moss_format: mossFormat }),
             recursive,
           } satisfies PrepareHybridTagsOptions,
         }));
@@ -328,7 +344,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
           enabled_categories: [...enabledCats],
           use_gpu: useGpu,
           replace_underscore: replaceUnderscore,
-          ...splitOutputFormat(outputFormat),
+          ...output,
           escape_parentheses: escapeParentheses,
           existing_tags_action: preferExisting ? 'skip' : 'overwrite',
           hybrid_mode: true,
@@ -357,10 +373,11 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
           recursive,
           // JSON 写回：回复带字段分段时按 LLM 的归属重排 count/appearance/tags/environment，
           // 没有分段时差量写回（保留原字段归属，只应用增删）
-          file_format: isJson ? 'json' : 'txt',
+          file_format: output.output_format,
+          ...(mossFormat && { moss_format: mossFormat }),
           // 自然语言打标：LLM 回复整段写入 txt，不做标签解析（仅 txt 有意义）
           caption_mode: !isJson && captionMode,
-          // 触发词：txt 强制置于开头（标签/自然语言都是），JSON 追加进 artist 字段
+          // MOSS 写入描述开头，普通 JSON 追加到 artist。
           trigger_word: triggerWord,
           // 只归类不增删：标签集合由后端保证恒定（仅 JSON 有字段结构）
           preserve_tags: isJson && preserveTags,
@@ -472,7 +489,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
               <Trash2 style={{ width: 13, height: 13 }} />
             </button>
             <button className="btn btn-ghost btn-sm" title={t('llmApi.resetDefault')} aria-label={t('llmApi.resetDefault')}
-              onClick={() => applyPreset(presetId)}><RotateCcw size={14} /></button>
+              onClick={() => applyPreset(presetId, true)}><RotateCcw size={14} /></button>
 
           </div>
         </div>
@@ -487,7 +504,7 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
           <section className="hybrid-settings-section">
             <div className="hybrid-settings-heading">
               <h3 className="hybrid-settings-title">{t('gbc.analysisSettings')}</h3>
-              <label className="hybrid-gbc-switch" title={!supportsNaturalLanguage ? t('gbc.naturalPresetRequired') : undefined}><span>{t('gbc.enhance')}</span><Switch checked={refineWithGbc} onChange={setGbcEnabled} disabled={processing || !supportsNaturalLanguage} aria-label={t('gbc.enhance')} size="sm" /></label>
+              <label className="hybrid-gbc-switch" title={!supportsNaturalLanguage ? t('gbc.naturalPresetRequired') : undefined}><span>{gbcLabel}</span><Switch checked={refineWithGbc} onChange={setGbcEnabled} disabled={processing || !supportsNaturalLanguage} aria-label={gbcLabel} size="sm" /></label>
             </div>
             {refineWithGbc && <>
               <GbcAnalysisFields models={gbcModels} value={gbcLimits} onChange={setGbcLimits} disabled={processing} />
@@ -498,12 +515,9 @@ export default function HybridTaggerTab({ gbcModels }: { gbcModels: GbcModels })
             <h3 className="hybrid-settings-title">{t('hybridTagger.outputSettings')}</h3>
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 'var(--space-3)' }}>
               <div className="form-group">
-                <label className="form-label">{t('hybridTagger.outputFormat')}</label>
-                <CustomSelect value={outputFormat} onChange={handleFormatChange} options={[
-                  { value: 'txt', label: t('hybridTagger.formatTxt') },
-                  { value: 'json', label: t('hybridTagger.formatJson') },
-                  { value: 'json_simplified', label: t('hybridTagger.formatJsonSimplified') },
-                ]} />
+                <label id="hybrid-output-format" className="form-label">{t('hybridTagger.outputFormat')}</label>
+                <CustomSelect labelledBy="hybrid-output-format" value={outputChoice} onChange={handleFormatChange}
+                  disabled={processing} options={tagOutputOptions(t, 'hybrid')} />
               </div>
               <div className="form-group">
                 <label htmlFor="hybrid-trigger-word" className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>

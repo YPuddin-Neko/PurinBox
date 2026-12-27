@@ -23,7 +23,7 @@ pub(crate) fn draft_label_format(path: &Path) -> Option<&'static str> {
         .find(|format| draft_path(Path::new("x"), format).extension() == Some(extension))
 }
 
-/// 是不是辅助打标的中间标签文件（见 `draft_label_format`）
+/// 是不是混合打标的中间标签文件（见 `draft_label_format`）
 pub(crate) fn is_draft_path(path: &Path) -> bool {
     draft_label_format(path).is_some()
 }
@@ -50,7 +50,7 @@ pub(crate) struct Preparation {
     pub failed: Vec<(PathBuf, String)>,
 }
 
-/// 辅助打标的准备阶段：先清掉输入目录下残留的全部草稿（包括图片已改名或删除后留下的），
+/// 混合打标的准备阶段：先清掉输入目录下残留的全部草稿（包括图片已改名或删除后留下的），
 /// 再按输出格式 `format` 给每张图准备草稿——已有同格式标签（txt 输出时也可以是 JSON 标签）
 /// 就复制一份；JSON 输出且只有 txt 标签的放进 `to_convert`。原标签保持不动，直到 VLM 成功写回。
 ///
@@ -59,6 +59,7 @@ pub(crate) fn prepare_sources(
     input: &Path,
     recursive: bool,
     format: &str,
+    moss: bool,
 ) -> Result<Preparation, String> {
     if !matches!(format, "txt" | "json") {
         return Err("不支持的标签格式".into());
@@ -77,7 +78,9 @@ pub(crate) fn prepare_sources(
             break;
         }
         clear_drafts(&image)?;
-        let reuse = if super::has_label(&image, format) {
+        let reuse = if moss {
+            ["moss.json", "json", "txt"].into_iter().find(|ext| super::has_label(&image, ext))
+        } else if super::has_label(&image, format) {
             Some(format)
         } else if format == "txt" && super::has_label(&image, "json") {
             Some("json")
@@ -85,7 +88,8 @@ pub(crate) fn prepare_sources(
             None
         };
         if let Some(source) = reuse {
-            match std::fs::copy(image.with_extension(source), draft_path(&image, source)) {
+            let draft_format = if source == "moss.json" { "json" } else { source };
+            match std::fs::copy(image.with_extension(source), draft_path(&image, draft_format)) {
                 Ok(_) => result.copied += 1,
                 Err(e) => result
                     .failed
@@ -143,7 +147,7 @@ pub(crate) fn write_final(image: &Path, output: &Path, content: &str) -> Result<
 
 /// 写标签文件，返回是否写入：目标不存在时独占创建；目标已存在但是空文件（没有标签可保护）时
 /// 先写临时文件再改名替换。非空的目标文件绝不覆盖
-fn write_unless_labeled(output: &Path, content: &str) -> Result<bool, String> {
+pub(super) fn write_unless_labeled(output: &Path, content: &str) -> Result<bool, String> {
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -274,7 +278,7 @@ mod tests {
         std::fs::write(&image, "image").unwrap();
         for format in ["txt", "json"] {
             std::fs::write(image.with_extension(format), "existing").unwrap();
-            let prepared = prepare_sources(&root, false, format).unwrap();
+            let prepared = prepare_sources(&root, false, format, false).unwrap();
             assert_eq!(prepared.copied, 1);
             assert!(prepared.to_convert.is_empty());
             assert_eq!(
@@ -288,12 +292,12 @@ mod tests {
             );
         }
         std::fs::remove_file(image.with_extension("txt")).unwrap();
-        let prepared = prepare_sources(&image, false, "txt").unwrap();
+        let prepared = prepare_sources(&image, false, "txt", false).unwrap();
         assert_eq!(prepared.copied, 1);
         assert_eq!(source_path(&image, "txt"), draft_path(&image, "json"));
         std::fs::remove_file(image.with_extension("json")).unwrap();
         std::fs::write(image.with_extension("txt"), "solo").unwrap();
-        let prepared = prepare_sources(&image, false, "json").unwrap();
+        let prepared = prepare_sources(&image, false, "json", false).unwrap();
         assert_eq!(prepared.to_convert, std::slice::from_ref(&image));
         assert_eq!(prepared.copied, 0);
         assert!(!draft_path(&image, "json").exists());
@@ -331,7 +335,7 @@ mod tests {
             std::fs::write(draft, "stale").unwrap();
         }
 
-        let prepared = prepare_sources(&root, false, "json").unwrap();
+        let prepared = prepare_sources(&root, false, "json", false).unwrap();
         assert_eq!(
             (prepared.total, prepared.copied, prepared.unlabeled),
             (4, 1, 2)
@@ -343,7 +347,7 @@ mod tests {
         assert!(draft_path(&root.join("reuse.png"), "json").exists());
         assert!(!draft_path(&root.join("empty.png"), "json").exists());
 
-        let prepared = prepare_sources(&root, true, "txt").unwrap();
+        let prepared = prepare_sources(&root, true, "txt", false).unwrap();
         assert_eq!(
             (prepared.total, prepared.copied, prepared.unlabeled),
             (5, 2, 3)
@@ -383,7 +387,7 @@ mod tests {
             std::fs::write(root.join(name).with_extension("txt"), "solo").unwrap();
         }
         super::super::inference::cancel_tagging();
-        let prepared = prepare_sources(&root, false, "txt").unwrap();
+        let prepared = prepare_sources(&root, false, "txt", false).unwrap();
         super::super::inference::reset_tagging_cancel();
         assert_eq!(
             (prepared.total, prepared.copied, prepared.unlabeled),

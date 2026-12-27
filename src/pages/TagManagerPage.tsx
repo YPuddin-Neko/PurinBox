@@ -451,7 +451,7 @@ export default function TagManagerPage() {
       )}
 
       <div className={mode === 'gbc' ? 'tab-panel-enter' : undefined} style={{ display: mode === 'gbc' ? 'flex' : 'none', flex: 1, overflow: 'hidden', minHeight: 0 }}>
-        <GbcTagTab ref={gbcTabRef} recursive={recursive} onDirtyChange={setGbcDirtyCount} onLoadingChange={setGbcLoading} onSavingChange={setGbcSaving} />
+        <GbcTagTab ref={gbcTabRef} active={mode === 'gbc'} recursive={recursive} onDirtyChange={setGbcDirtyCount} onLoadingChange={setGbcLoading} onSavingChange={setGbcSaving} />
       </div>
 
       <div className={mode === 'json' ? 'tab-panel-enter' : undefined} style={{ display: mode === 'json' ? 'flex' : 'none', flex: 1, overflow: 'hidden', minHeight: 0 }}>

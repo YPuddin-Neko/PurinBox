@@ -49,7 +49,7 @@ Most preprocessing tools accept either a single image or a whole directory, with
 
 | Tool | Description |
 | --- | --- |
-| **Image Tagger** | Generate Danbooru tags with local WD / CL / PixAI taggers, natural-language captions with VLM APIs, and structured descriptions with GBC; supports Assisted Tagging (local tagging + VLM refinement) with configurable request timeout |
+| **Image Tagger** | Generate tags with local WD, CL or PixAI models or describe images with a VLM. Hybrid Tagging refines local tags with a VLM and supports GBC and MOSS annotations. |
 | **Tag Manager** | Visually manage Danbooru (`TXT`), natural-language (`TXT`), combined (`JSON`), and GBC (`GBC.JSON`) caption files with multi-tag filtering, batch add/remove/replace, drag-and-drop reordering, tag translation, and zoomable preview |
 
 ### Advanced Tools
@@ -64,11 +64,22 @@ Most preprocessing tools accept either a single image or a whole directory, with
 | **Dataset Balancer** | Step and epoch balancing calculator with distribution charts for LoRA / DreamBooth multi-concept folders |
 | **Image Metadata** | Read, edit, and export generation metadata from A1111, ComfyUI, and NovelAI images (PNG / WebP / JPEG) |
 
+### MOSS annotations
+
+In **Hybrid Tagging**, choose **TXT** for comma-separated tags or a caption. Choose **JSON** for full or simplified tags or either MOSS format.
+
+- **MOSS Caption** saves long, medium and short descriptions, watermark boxes and border information.
+- **MOSS Layout** saves a summary and the coordinates, type and description of each region. Enable GBC to locate regions using detection boxes.
+
+VLM tagging and GBC refinement can also produce both formats. Select an image in **Tag Manager → Structured Tags (JSON)** to edit descriptions and adjust boxes on the preview.
+
+PurinBox normally writes a matching `.json` file. If the image already has regular JSON tags, it saves the MOSS annotations in `.moss.json`. When both files exist, select the `.moss.json` suffix in your training tool to use the MOSS annotations.
+
 ### GBC Structured Captioning
 
 PurinBox integrates KohakuGBC to generate accurate natural-language captions grounded in regions and object relationships:
 
-- **Entry Points**: Use **Image Tagger → GBC Refine** to enrich existing `TXT` / `JSON` captions, or enable GBC inside **Assisted Tagging** natural-language presets.
+- Use **Image Tagger → GBC Refine** to enrich existing `TXT` or `JSON` captions, or enable GBC in a **Hybrid Tagging** caption preset.
 - **Managed Environment & Models**: Automatically sets up an isolated `env/gbc` environment and downloads selected detection and embedding models (such as OWLv2 and SAM 3) into `models/gbc`, supporting CPU, CUDA, and MPS (with an optional experimental GPU acceleration toggle in Settings).
 - **Graph Editing**: Keep `.gbc.json` sidecars to inspect hierarchical bounding boxes, adjust region boxes and node descriptions in **Tag Manager → GBC Format**, and re-run refinement afterward.
 

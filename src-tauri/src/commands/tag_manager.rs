@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use super::tag_text::{field_tags, join_tags, split_tags};
+use super::moss;
 
 fn image_display_name(root: &Path, path: &Path, recursive: bool) -> String {
     if recursive {
@@ -39,13 +40,6 @@ fn scan_dataset<T>(
 /// 写与图片同名、换了扩展名的旁路文件
 fn write_sidecar(image: &Path, ext: &str, content: &str) -> Result<(), String> {
     let path = image.with_extension(ext);
-    if ext == "json" {
-        if let Ok(existing) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&existing) {
-                if is_structured_caption(&value) { return Err("GBC / Layout 文件只读，请使用精细描述重新导出".into()); }
-            }
-        }
-    }
     std::fs::write(&path, content).map_err(|e| format!("写入失败 {}: {}", path.display(), e))
 }
 
@@ -296,30 +290,33 @@ pub struct JsonImageItem {
     pub path: String,
     pub filename: String,
     pub data: JsonTagData,
+    pub simplified: bool,
     pub has_json: bool,
     /// JSON 存在但解析失败：data 是空默认值，前端必须排除在批量操作/保存之外
     #[serde(default)]
     pub parse_failed: bool,
     pub structured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moss: Option<serde_json::Value>,
+    #[serde(default)]
+    pub moss_sidecar: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonDataset {
     pub images: Vec<JsonImageItem>,
-    /// "full" | "simplified" | "unknown"
-    pub detected_format: String,
 }
 
 pub(crate) fn is_structured_caption(v: &serde_json::Value) -> bool {
     v.get("vertices").is_some() || v.get("graph").and_then(|g| g.get("vertices")).is_some()
-        || (v.get("items").is_some() && v.get("summary").is_some())
+        || moss::kind(v).is_some()
 }
 
 /// 优先使用主标签中的区域；自然语言标签可复用同名 GBC 原始图。
 #[tauri::command]
 pub fn load_image_regions(path: String) -> Option<serde_json::Value> {
     let image = std::path::Path::new(&path);
-    for extension in ["json", "gbc.json"] {
+    for extension in ["moss.json", "json", "gbc.json"] {
         if let Ok(content) = std::fs::read_to_string(image.with_extension(extension)) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
                 if is_structured_caption(&value) {
@@ -334,22 +331,25 @@ pub fn load_image_regions(path: String) -> Option<serde_json::Value> {
 /// 加载 JSON 标签数据集
 #[tauri::command]
 pub fn load_json_dataset(folder: String, recursive: Option<bool>) -> Result<JsonDataset, String> {
-    let mut detected_format = "unknown";
-    let images = scan_dataset(&folder, recursive, |p, filename| {
+    let mut images = scan_dataset(&folder, recursive, |p, filename| {
+        let editable = |v: &serde_json::Value| {
+            moss::kind(v).is_some_and(|kind| moss::validate(v, kind, &p).is_ok())
+        };
+        let mut document = None;
         let (data, has_json, fmt, parse_failed) =
             match std::fs::read_to_string(p.with_extension("json")) {
                 Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
                     Ok(v) if is_structured_caption(&v) => {
                         let mut data = JsonTagData::default();
-                        data.ai_output.nl = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                        if editable(&v) {
+                            document = Some(v);
+                        } else {
+                            data.ai_output.nl = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                        }
                         (data, true, "structured", true)
                     },
-                    Ok(v) if is_full_json(&v) => match serde_json::from_value::<JsonTagData>(v) {
-                        Ok(d) => (d, true, "full", false),
-                        Err(_) => (JsonTagData::default(), true, "unknown", true),
-                    },
-                    Ok(v) => match parse_simplified_format(&v) {
-                        Some(d) => (d, true, "simplified", false),
+                    Ok(v) => match parse_tag_json(v) {
+                        Some((data, fmt)) => (data, true, fmt, false),
                         None => (JsonTagData::default(), true, "unknown", true),
                     },
                     Err(_) => (JsonTagData::default(), true, "unknown", true),
@@ -361,24 +361,41 @@ pub fn load_json_dataset(folder: String, recursive: Option<bool>) -> Result<Json
                 Err(_) => (JsonTagData::default(), false, "unknown", true),
             };
 
-        if has_json && detected_format == "unknown" {
-            detected_format = fmt;
+        let mut moss_sidecar = false;
+        if document.is_none() {
+            if let Ok(bytes) = std::fs::read(p.with_extension("moss.json")) {
+                if let Ok(v) = serde_json::from_slice(&bytes) {
+                    if editable(&v) {
+                        document = Some(v);
+                        moss_sidecar = true;
+                    }
+                }
+            }
         }
-
         JsonImageItem {
             path: p.to_string_lossy().to_string(),
             filename,
             data,
-            has_json,
-            parse_failed,
-            structured: fmt == "structured",
+            simplified: fmt == "simplified",
+            has_json: has_json || moss_sidecar,
+            parse_failed: parse_failed || (moss_sidecar && !has_json),
+            structured: fmt == "structured" || (moss_sidecar && !has_json),
+            moss: document,
+            moss_sidecar,
         }
     })?;
 
-    Ok(JsonDataset {
-        images,
-        detected_format: detected_format.to_string(),
-    })
+    // 只有目录中已有的普通标签全是简化格式时，新建文件才沿用简化格式。
+    if images.iter().any(|img| img.simplified)
+        && !images.iter().any(|img| img.has_json && !img.parse_failed && !img.simplified)
+    {
+        for img in &mut images {
+            if !img.has_json && !img.parse_failed {
+                img.simplified = true;
+            }
+        }
+    }
+    Ok(JsonDataset { images })
 }
 
 /// 判断 JSON 是否为完整格式（顶层含结构化字段）。
@@ -388,6 +405,14 @@ pub(crate) fn is_full_json(v: &serde_json::Value) -> bool {
     ["ai_output", "fixed", "from_path", "character"]
         .iter()
         .any(|key| v.get(key).is_some_and(serde_json::Value::is_object))
+}
+
+fn parse_tag_json(value: serde_json::Value) -> Option<(JsonTagData, &'static str)> {
+    if is_full_json(&value) {
+        serde_json::from_value(value).ok().map(|data| (data, "full"))
+    } else {
+        parse_simplified_format(&value).map(|data| (data, "simplified"))
+    }
 }
 
 /// 解析简化格式 JSON（扁平结构）转为完整格式
@@ -424,6 +449,7 @@ fn parse_simplified_format(v: &serde_json::Value) -> Option<JsonTagData> {
 pub struct SaveJsonItem {
     pub path: String,
     pub data: JsonTagData,
+    pub simplified: bool,
 }
 
 /// 将完整格式转为简化格式 JSON Value（9 个键恒定输出，空值占位不省略）
@@ -462,25 +488,41 @@ fn serialize_json(data: &JsonTagData, simplified: bool) -> Result<String, String
     .map_err(|e| format!("JSON 序列化失败: {}", e))
 }
 
+fn save_json_file(image_path: &str, data: &JsonTagData, simplified: bool) -> Result<(), String> {
+    let img = existing_image(image_path)?;
+    let path = img.with_extension("json");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let value = serde_json::from_slice(&bytes).map_err(|e| format!("标签 JSON 解析失败：{e}"))?;
+            if is_structured_caption(&value) {
+                return Err("不能用普通标签覆盖 GBC 或 MOSS 标注".into());
+            }
+            let (_, fmt) = parse_tag_json(value).ok_or("标签 JSON 结构无效，未覆盖原文件")?;
+            if (fmt == "simplified") != simplified {
+                return Err("标签格式已变化，请重新加载后再保存".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取失败 {}: {e}", path.display())),
+    }
+    write_sidecar(img, "json", &serialize_json(data, simplified)?)
+}
+
 #[tauri::command]
 pub fn save_single_json_file(
     image_path: String,
     data: JsonTagData,
     simplified: bool,
 ) -> Result<(), String> {
-    let img = existing_image(&image_path)?;
-    write_sidecar(img, "json", &serialize_json(&data, simplified)?)
+    save_json_file(&image_path, &data, simplified)
 }
 
 #[tauri::command]
-pub fn save_all_json_files(items: Vec<SaveJsonItem>, simplified: bool) -> SaveAllResult {
+pub fn save_all_json_files(items: Vec<SaveJsonItem>) -> SaveAllResult {
     save_each(
         &items,
         |item| &item.path,
-        |item| {
-            let content = serialize_json(&item.data, simplified)?;
-            write_sidecar(existing_image(&item.path)?, "json", &content)
-        },
+        |item| save_json_file(&item.path, &item.data, item.simplified),
     )
 }
 
@@ -886,6 +928,101 @@ mod save_tests {
     }
 
     #[test]
+    fn mixed_json_round_trips_each_format_in_either_order() {
+        for simple_first in [true, false] {
+            let root = TempDir::new("mixed_json");
+            let (simple, full) = if simple_first { ("a", "b") } else { ("b", "a") };
+            for stem in ["a", "b", "new"] {
+                image(&root, &format!("{stem}.png"));
+            }
+            let simple_path = root.join(format!("{simple}.json"));
+            let full_path = root.join(format!("{full}.json"));
+            std::fs::write(&simple_path, r#"{"character":"miku","tags":["smile"]}"#).unwrap();
+            std::fs::write(
+                &full_path,
+                json!({
+                    "character": {"name": "miku", "variant": "winter"},
+                    "from_path": {"appearance": ["scarf"]},
+                    "ai_output": {"appearance": ["blue hair"], "tags": ["smile"]},
+                    "extra": {"source": "user"}
+                }).to_string(),
+            ).unwrap();
+            let load = || load_json_dataset(root.to_string_lossy().into_owned(), None).unwrap().images;
+            let images = load();
+            assert_eq!(images[0].simplified, simple_first);
+            assert_eq!(images[1].simplified, !simple_first);
+            assert!(!images[2].simplified);
+            for mut img in images.into_iter().take(2) {
+                img.data.ai_output.nl = Some("Edited.".into());
+                save_single_json_file(img.path, img.data, img.simplified).unwrap();
+            }
+
+            let items = load().into_iter().take(2).map(|mut img| {
+                assert_eq!(img.data.ai_output.nl.as_deref(), Some("Edited."));
+                img.data.ai_output.tags.push("standing".into());
+                SaveJsonItem { path: img.path, data: img.data, simplified: img.simplified }
+            }).collect();
+            let result = save_all_json_files(items);
+            assert_eq!(result.saved, 2, "{:?}", result.failed);
+            let read = |p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap();
+            let flat = read(simple_path);
+            assert_eq!(flat["character"], "miku");
+            assert_eq!(flat["tags"], json!(["smile", "standing"]));
+            assert!(!is_full_json(&flat));
+            let nested = read(full_path);
+            assert_eq!(nested["character"]["variant"], "winter");
+            assert_eq!(nested["from_path"]["appearance"], json!(["scarf"]));
+            assert_eq!(nested["ai_output"]["appearance"], json!(["blue hair"]));
+            assert_eq!(nested["ai_output"]["tags"], json!(["smile", "standing"]));
+            assert_eq!(nested["extra"]["source"], "user");
+        }
+    }
+
+    #[test]
+    fn unlabeled_image_inherits_only_unambiguous_simplified_format() {
+        let root = TempDir::new("new_json");
+        image(&root, "a.png");
+        image(&root, "b.png");
+        image(&root, "c.png");
+        std::fs::write(root.join("b.json"), r#"{"vertices":[]}"#).unwrap();
+        std::fs::write(root.join("c.json"), "{").unwrap();
+        let load = || load_json_dataset(root.to_string_lossy().into_owned(), None).unwrap().images;
+        assert!(!load()[0].simplified);
+        image(&root, "d.png");
+        std::fs::write(root.join("d.json"), r#"{"tags":["solo"]}"#).unwrap();
+        let img = load().remove(0);
+        assert!(!img.has_json && img.simplified);
+        save_single_json_file(img.path, img.data, img.simplified).unwrap();
+        let saved = load().remove(0);
+        assert!(saved.has_json && saved.simplified);
+    }
+
+    #[test]
+    fn stale_format_and_invalid_json_are_not_overwritten() {
+        let root = TempDir::new("changed_json");
+        let img = image(&root, "a.png");
+        let path = root.join("a.json");
+        let other = image(&root, "b.png");
+        for (content, simplified) in [
+            (r#"{"character":{"variant":"winter"}}"#, true),
+            (r#"{"tags":["solo"]}"#, false),
+            (r#"{"ai_output":{"tags":true}}"#, false),
+            ("{", true),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert!(save_single_json_file(img.clone(), JsonTagData::default(), simplified).is_err());
+            let items = vec![
+                SaveJsonItem { path: img.clone(), data: JsonTagData::default(), simplified },
+                SaveJsonItem { path: other.clone(), data: JsonTagData::default(), simplified: false },
+            ];
+            let result = save_all_json_files(items);
+            assert_eq!(result.saved, 1);
+            assert_eq!(result.failed[0].path, img);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[test]
     fn single_tag_save_trims_and_drops_blank_tags() {
         let root = TempDir::new("save_single_tags");
         let img = image(&root, "a.png");
@@ -923,11 +1060,11 @@ mod save_tests {
 
         // 前端发来的 JSON：标签数组里的空白和空项在读入时就清掉
         let items: Vec<SaveJsonItem> = serde_json::from_value(json!([
-            {"path": img, "data": {"ai_output": {"tags": [" smile ", "", "solo"]}}},
-            {"path": missing, "data": {}}
+            {"path": img, "data": {"ai_output": {"tags": [" smile ", "", "solo"]}}, "simplified": true},
+            {"path": missing, "data": {}, "simplified": false}
         ]))
         .unwrap();
-        let result = save_all_json_files(items, true);
+        let result = save_all_json_files(items);
         assert_eq!(result.saved, 1);
         assert_eq!(result.failed[0].path, missing);
         let written: serde_json::Value =
@@ -978,7 +1115,7 @@ mod json_extra_tests {
         let dataset = load_json_dataset(root.to_string_lossy().into_owned(), None).unwrap();
         let item = &dataset.images[0];
         assert!(item.has_json && !item.parse_failed);
-        assert_eq!(dataset.detected_format, "full");
+        assert!(!item.simplified);
         assert_eq!(item.data.character.name, "");
         assert_eq!(item.data.character.variant, "");
         assert_eq!(item.data.ai_output.tags, ["smile"]);

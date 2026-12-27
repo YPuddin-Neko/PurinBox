@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import {
-  Sparkles, Eye, ListPlus, ListX, BarChart3, Filter, Code, Trash2, CopyX,
+  ArrowLeftRight, Sparkles, Eye, ListPlus, ListX, BarChart3, Filter, Code, Trash2, CopyX,
   Lock, User, Layers, Shirt, Tags, TreePine,
 } from 'lucide-react';
 import { JSON_FIELDS, collectAllTags, jsonTagPreview, moveJsonTag, type JsonTagData } from '../utils/jsonTagFields';
@@ -22,12 +22,13 @@ import TagStatsPanel from './TagStatsPanel';
 import ScopeToggle, { type BatchScope } from './ScopeToggle';
 import TagAutocomplete from './TagAutocomplete';
 import { ImagePreviewPane, OptionChips, PanelSaveButton, ResizeHandle, TagPanelHeader, TagStatsActions, ToolSidebar } from './TagEditorLayout';
-import { Modal, AlertModal } from './Modal';
+import { Modal, AlertModal, ConfirmModal } from './Modal';
+import MossTagPanels from './MossTagPanels';
+import { mossDirty, mossText, saveMossFiles, type MossFile } from '../utils/mossDocument';
 
-/** parse_failed：JSON 存在但解析失败，data 只是空默认值。保存时会跳过这类条目，
- *  单图编辑和批量增删也跳过它们，免得被标成未保存却永远存不进文件。 */
-interface JsonImageItem { path: string; filename: string; data: JsonTagData; has_json: boolean; parse_failed?: boolean; structured?: boolean; dirty?: boolean; }
-interface JsonDataset { folder: string; images: JsonImageItem[]; detected_format: string; }
+/** 结构化或解析失败的主文件均标为 parse_failed，避免普通标签编辑和批量保存覆盖原文。 */
+interface JsonImageItem extends MossFile { filename: string; data: JsonTagData; simplified: boolean; has_json: boolean; parse_failed?: boolean; structured?: boolean; dirty?: boolean; }
+interface JsonDataset { images: JsonImageItem[]; }
 
 const sections = [
   { key: 'fixed', label: 'fixedSection', icon: Lock, color: '#f59e0b' },
@@ -56,10 +57,11 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingSingle, setSavingSingle] = useState(false);
+  const [showSource, setShowSource] = useState(false);
+  const [pendingLoad, setPendingLoad] = useState<'folder' | 'refresh'>();
   const [searchText, setSearchText] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'tagged' | 'untagged'>('all');
 
-  const [simplified, setSimplified] = useState(() => localStorage.getItem('json_tag_simplified') === 'true');
   const translation = useTagTranslation();
   const { translations, translateProgress } = translation;
   const [alertMsg, setAlertMsg] = useState('');
@@ -80,21 +82,18 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
   const [showSelDeleteModal, setShowSelDeleteModal] = useState(false);
   const [selDeleteScope, setSelDeleteScope] = useState<BatchScope>('all');
 
-  const visibleBatchFieldOptions = JSON_FIELDS.filter(field => !simplified || field.simplified).map(field => ({
-    value: field.key, label: `${field.name} - ${t(field.labelKey)}`,
-  }));
-
   const [col3Mode, setCol3Mode] = useState<'json' | 'stats'>('stats');
   const [tagFilterActive, setTagFilterActive] = useState(false);
 
   const filtered = useMemo(() => {
-    let list = images.map((img, i) => ({ ...img, _i: i }));
+    let list = images.map((img, i) => ({ ...img, _i: i, dirty: img.dirty || mossDirty(img) }));
     if (searchText) {
       const q = searchText.toLowerCase();
       list = list.filter(img => {
         if (img.filename.toLowerCase().includes(q)) return true;
         // 搜索比筛选多带一个 nl（自然语言描述里也能搜到词）
         const all = [...collectAllTags(img.data), img.data.ai_output?.nl || ''];
+        if (img.moss) all.push(...mossText(img.moss));
         return all.some(tag => tag.toLowerCase().includes(q));
       });
     }
@@ -116,12 +115,10 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
     try {
       await ensureAssetScope(sel as string);
       const r = await invoke<JsonDataset>('load_json_dataset', { folder: sel as string, recursive });
-      setImages(r.images.map(img => ({ ...img, dirty: false })));
+      setImages(r.images.map(img => ({ ...img, originalMoss: img.moss, dirty: false })));
       setSelectedIdx(r.images.length > 0 ? 0 : -1);
-      setFolderPath(sel as string); setSearchText(''); setFilterMode('all');
-      if (r.detected_format === 'simplified') { setSimplified(true); localStorage.setItem('json_tag_simplified', 'true'); }
-      else if (r.detected_format === 'full') { setSimplified(false); localStorage.setItem('json_tag_simplified', 'false'); }
-    } catch (e) { console.error(e); } finally { setLoading(false); }
+      setShowSource(false); setFolderPath(sel as string); setSearchText(''); setFilterMode('all');
+    } catch (e) { setAlertMsg(String(e)); } finally { setLoading(false); }
   }, [recursive, t, setSelectedIdx]);
   const handleRefresh = useCallback(async () => {
     if (!folderPath) return;
@@ -129,47 +126,75 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
     try {
       await ensureAssetScope(folderPath);
       const r = await invoke<JsonDataset>('load_json_dataset', { folder: folderPath, recursive });
-      setImages(r.images.map(img => ({ ...img, dirty: false })));
-    } catch (e) { console.error(e); } finally { setLoading(false); }
+      setImages(r.images.map(img => ({ ...img, originalMoss: img.moss, dirty: false })));
+    } catch (e) { setAlertMsg(String(e)); } finally { setLoading(false); }
   }, [folderPath, recursive]);
 
   const cur = selectedIdx >= 0 && selectedIdx < images.length ? images[selectedIdx] : null;
+  const simplified = !!cur?.simplified;
   const editable = !!cur && !cur.parse_failed;
-  const dirtyCount = images.filter(i => i.dirty).length;
-
+  // 批量操作只展示当前范围内所有可编辑文件都能保存的字段。
+  const includesSimple = batchScope === 'current' ? simplified
+    : (batchScope === 'filtered' ? filtered : images).some(image => !image.parse_failed && image.simplified);
+  const batchFields = JSON_FIELDS.filter(field => !includesSimple || field.simplified);
+  const visibleBatchFieldOptions = batchFields.map(field => ({
+    value: field.key, label: `${field.name} - ${t(field.labelKey)}`,
+  }));
+  const targetField = batchFields.find(field => field.key === batchField);
+  const dirtyCount = images.filter(i => i.dirty || mossDirty(i)).length;
+  const canSwitch = cur?.moss && cur.moss_sidecar && !cur.structured;
+  const showMoss = !!cur?.moss && (!canSwitch || !showSource);
+  const busy = saving || savingSingle;
   const handleSaveSingle = useCallback(async () => {
-    if (!cur || !cur.dirty || cur.parse_failed) return;
-    const sent = new Map([[cur.path, cur.data]]);
+    if (!cur || busy || loading) return;
     setSavingSingle(true);
     try {
-      await invoke('save_single_json_file', { imagePath: cur.path, data: cur.data, simplified });
-      setImages(previous => settleSaved(previous, sent, [], image => image.data));
+      if (showMoss) {
+        const { failures, settle } = await saveMossFiles([cur], args => invoke('save_moss_document', args));
+        setImages(settle);
+        if (failures.length) setAlertMsg(saveFailureAlert(failures, t));
+      } else if (cur.dirty && !cur.parse_failed) {
+        const sent = new Map([[cur.path, cur.data]]);
+        await invoke('save_single_json_file', { imagePath: cur.path, data: cur.data, simplified: cur.simplified });
+        setImages(previous => settleSaved(previous, sent, [], image => image.data));
+      }
     } catch (e) {
       setAlertMsg(`${t('tagEditor.saveFailed')}: ${String(e)}`);
     } finally { setSavingSingle(false); }
-  }, [cur, simplified, t]);
+  }, [cur, t, showMoss, busy, loading]);
   const handleSaveAll = useCallback(async () => {
+    if (busy || loading) return;
     const dirty = images.filter(i => i.dirty && !i.parse_failed);
-    if (!dirty.length) return;
-    const sent = new Map(dirty.map(i => [i.path, i.data]));
     setSaving(true);
     try {
-      const failures = saveFailures(await invoke<SaveAllResult>('save_all_json_files', { items: dirty.map(i => ({ path: i.path, data: i.data })), simplified }));
+      const moss = await saveMossFiles(images, args => invoke('save_moss_document', args));
+      setImages(moss.settle);
+      const failures = dirty.length ? saveFailures(await invoke<SaveAllResult>('save_all_json_files', {
+        items: dirty.map(({ path, data, simplified }) => ({ path, data, simplified })),
+      })) : [];
+      const sent = new Map(dirty.map(i => [i.path, i.data]));
       setImages(previous => settleSaved(previous, sent, failures, image => image.data));
-      if (failures.length) setAlertMsg(saveFailureAlert(failures, t));
+      const errors = [...moss.failures, ...failures];
+      if (errors.length) setAlertMsg(saveFailureAlert(errors, t));
     } catch (e) {
       setAlertMsg(`${t('tagEditor.saveFailed')}: ${String(e)}`);
     } finally { setSaving(false); }
-  }, [images, simplified, t]);
+  }, [images, t, busy, loading]);
+
+  const requestLoad = useCallback(async (action: 'folder' | 'refresh') => {
+    if (busy || loading) return;
+    if (images.some(mossDirty)) setPendingLoad(action);
+    else await (action === 'folder' ? handleLoadFolder() : handleRefresh());
+  }, [images, busy, loading, handleLoadFolder, handleRefresh]);
 
   useImperativeHandle(ref, () => ({
-    loadFolder: handleLoadFolder,
+    loadFolder: () => requestLoad('folder'),
     saveAll: handleSaveAll,
-  }), [handleLoadFolder, handleSaveAll]);
+  }), [requestLoad, handleSaveAll]);
 
   useEffect(() => { onDirtyChange?.(dirtyCount); }, [dirtyCount, onDirtyChange]);
   useEffect(() => { onLoadingChange?.(loading); }, [loading, onLoadingChange]);
-  useEffect(() => { onSavingChange?.(saving); }, [saving, onSavingChange]);
+  useEffect(() => { onSavingChange?.(busy); }, [busy, onSavingChange]);
 
   const taggedCount = images.filter(image => image.has_json).length;
   const currentTags = useMemo(() => new Set(cur ? collectAllTags(cur.data) : []), [cur]);
@@ -207,7 +232,7 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
   };
   // 手输的标签与文件里的比较两侧都按 tagKey：存的 long_hair 和输入的 Long Hair 是同一个标签
   const handleBatchAdd = () => {
-    const tags = splitTagInput(batchTags), field = JSON_FIELDS.find(item => item.key === batchField);
+    const tags = splitTagInput(batchTags), field = targetField;
     if (!field || !tags.length || batchScope === 'current' && !editable || batchScope === 'filtered' && !hasFiltered) return;
     const filteredPaths = batchScope === 'filtered' ? new Set(filtered.map(image => image.path)) : null;
     setImages(previous => previous.map((image, index) => {
@@ -221,6 +246,7 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
     setBatchTags(''); setShowBatchAddModal(false);
   };
   const handleBatchDelete = () => {
+    if (batchField !== 'all' && !targetField) return;
     const tags = splitTagInput(batchTags);
     if (!tags.length || batchScope === 'current' && !editable || batchScope === 'filtered' && !hasFiltered) return;
     removeTags(tags, batchScope, batchField, tagKey);
@@ -235,13 +261,18 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
       return data === image.data ? image : { ...image, data, dirty: true };
     }));
   };
+  const sourceSwitch = canSwitch && (
+    <button className="btn btn-ghost tag-header-btn" type="button" onClick={() => setShowSource(v => !v)}>
+      <ArrowLeftRight size={12} />{showMoss ? t('mossEditor.original') : 'MOSS'}
+    </button>
+  );
   const parseFailedBadge = cur?.parse_failed && (
     <span style={{ fontSize: 10, color: RED, fontWeight: 600, padding: '1px 6px', borderRadius: 4,
       background: 'rgba(248,113,113,0.12)', border: '1px solid rgba(248,113,113,0.3)' }}>
       {t(cur.structured ? 'gbc.structuredReadonly' : 'jsonTag.parseFailed')}
     </span>
   );
-  const formatBadge = images.length > 0 && !cur?.structured && (
+  const formatBadge = editable && (
     <span style={{ fontSize: 9, padding: '2px 8px', borderRadius: 10, fontWeight: 700,
       background: simplified ? 'rgba(34,197,94,0.15)' : 'rgba(99,102,241,0.15)', color: simplified ? '#22c55e' : '#818cf8',
       border: `1px solid ${simplified ? 'rgba(34,197,94,0.25)' : 'rgba(99,102,241,0.25)'}` }}>
@@ -250,14 +281,26 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
   );
 
   return (
-    <div style={{ flex: 1, display: 'flex', overflow: 'hidden', minHeight: 0 }}>
+    <div style={{ flex: 1, display: 'flex', overflow: 'hidden', minHeight: 0 }} onKeyDown={e => {
+      if (!cur?.moss || e.defaultPrevented || e.nativeEvent.isComposing || pendingLoad || alertMsg) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); void handleSaveSingle(); return; }
+      if (!showMoss || (e.target as HTMLElement).closest('input, textarea, [contenteditable], .cs-root')) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); goPrev(); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); goNext(); }
+    }}>
       <ImageGridColumn key={folderPath} width={col1.size} items={filtered} total={images.length} tagged={taggedCount}
         search={searchText} onSearch={setSearchText} filter={filterMode} onFilter={setFilterMode}
-        selected={selectedIdx} onSelect={setSelectedIdx} onRefresh={folderPath ? handleRefresh : undefined} loading={loading}
-        badge={image => image.has_json ? String(collectAllTags(image.data).length) : null} />
+        selected={selectedIdx} onSelect={setSelectedIdx} onRefresh={folderPath ? () => void requestLoad('refresh') : undefined} loading={loading}
+        badge={image => image.moss ? ('items' in image.moss ? 'Layout' : 'Caption') : image.has_json ? String(collectAllTags(image.data).length) : null} />
 
       <ResizeHandle axis="x" onMouseDown={col1.onMouseDown} />
 
+      {showMoss && cur?.moss ? (
+        <MossTagPanels key={cur.path} path={cur.path} filename={cur.filename} index={position} total={filtered.length}
+          onPrev={goPrev} onNext={goNext} doc={cur.moss} dirty={mossDirty(cur)} saving={busy} save={handleSaveSingle}
+          toggleSource={sourceSwitch}
+          update={moss => setImages(previous => previous.map(image => image.path === cur.path && image.moss !== moss ? { ...image, moss } : image))} />
+      ) : <>
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden' }}>
         <ImagePreviewPane path={cur?.path} filename={cur?.filename} index={position} total={filtered.length}
           onPrev={goPrev} onNext={goNext} badge={parseFailedBadge} style={{ height: preview.size, flexShrink: 0 }} />
@@ -266,7 +309,10 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
 
         <div className="tag-card" style={{ flex: 1, minHeight: 0 }}>
           <TagPanelHeader icon={Sparkles} color="#22d3ee" title={t('jsonTag.jsonEditor')} extra={formatBadge}>
-            <PanelSaveButton saving={savingSingle} disabled={!cur || !cur.dirty} onClick={handleSaveSingle} />
+            <div className="tag-header-actions">
+              {sourceSwitch}
+              <PanelSaveButton saving={savingSingle} disabled={!cur || !cur.dirty || saving} onClick={handleSaveSingle} />
+            </div>
           </TagPanelHeader>
 
           <div {...tagDrag.editorProps} style={{ flex: 1, overflowY: 'auto', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -365,6 +411,11 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
         ]} />}
       </div>
 
+      </>}
+      <ConfirmModal open={!!pendingLoad} message={t('sdMetadata.discardChanges')} confirmText={t('sdMetadata.discard')}
+        cancelText={t('sdMetadata.keepEditing')} onClose={() => setPendingLoad(undefined)}
+        onConfirm={() => void (pendingLoad === 'folder' ? handleLoadFolder() : handleRefresh())} />
+
       <Modal open={showBatchAddModal} onClose={() => setShowBatchAddModal(false)} title={t('tagEditor.batchAddTitle')} width={440} sectioned
         headerIcon={<ListPlus size={16} color="#4ade80" />}>
         <OptionChips legend={t('jsonTag.targetField')} options={visibleBatchFieldOptions} value={batchField} onChange={setBatchField} />
@@ -376,7 +427,7 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
         <div className="tag-batch-actions">
           <button className="btn btn-ghost" onClick={() => setShowBatchAddModal(false)}>{t('common.cancel')}</button>
           <button className="btn btn-primary" onClick={handleBatchAdd}
-            disabled={!batchTags.trim() || (batchScope === 'current' && !editable) || (batchScope === 'filtered' && !hasFiltered)}>
+            disabled={!targetField || !batchTags.trim() || (batchScope === 'current' && !editable) || (batchScope === 'filtered' && !hasFiltered)}>
             <ListPlus style={{ width: 12, height: 12 }} />{t('jsonTag.batchApplyAdd')}
           </button>
         </div>
@@ -391,7 +442,7 @@ const JsonTagTab = forwardRef<JsonTagTabHandle, {
         <div className="tag-batch-actions">
           <button className="btn btn-ghost" onClick={() => setShowBatchDeleteModal(false)}>{t('common.cancel')}</button>
           <button className="btn btn-danger" onClick={handleBatchDelete}
-            disabled={!batchTags.trim() || (batchScope === 'current' && !editable) || (batchScope === 'filtered' && !hasFiltered)}>
+            disabled={(batchField !== 'all' && !targetField) || !batchTags.trim() || (batchScope === 'current' && !editable) || (batchScope === 'filtered' && !hasFiltered)}>
             <ListX style={{ width: 12, height: 12 }} />{t('jsonTag.batchApplyDelete')}
           </button>
         </div>

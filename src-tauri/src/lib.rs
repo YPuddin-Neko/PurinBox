@@ -128,6 +128,7 @@ pub fn run() {
             commands::gbc_document::load_gbc_document,
             commands::gbc_document::load_gbc_dataset,
             commands::gbc_document::save_gbc_document,
+            commands::moss::save_moss_document,
             load_json_dataset,
             save_single_json_file,
             save_all_json_files,

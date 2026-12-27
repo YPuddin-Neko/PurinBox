@@ -58,6 +58,8 @@ export type TaggerCategory = (typeof TAGGER_CATEGORY_KEYS)[number];
 /** 标签文件格式；JSON 的完整/简化布局另由 json_simplified 区分 */
 const TAG_FILE_FORMATS = ['txt', 'json'] as const;
 export type TagFileFormat = (typeof TAG_FILE_FORMATS)[number];
+export const MOSS_FORMATS = ['moss_caption', 'moss_layout'] as const;
+export type MossFormat = (typeof MOSS_FORMATS)[number];
 
 const APPEND_POSITIONS = ['prepend', 'append'] as const;
 export type AppendPosition = (typeof APPEND_POSITIONS)[number];
@@ -850,14 +852,15 @@ export interface TaggerOptions {
   sort_by?: TagSortOrder;
   /** 默认 'overwrite' */
   existing_tags_action?: ExistingTagsAction;
-  /** 辅助打标：本地标签写入专用中间文件 */
+  /** 混合打标：本地标签写入专用中间文件 */
   hybrid_mode?: boolean;
+  moss_format?: MossFormat;
   /** 默认 1 */
   batch_size?: number;
   recursive?: boolean;
 }
 
-export type TaggerSettings = Required<Omit<TaggerOptions, keyof InputIO>>;
+export type TaggerSettings = Required<Omit<TaggerOptions, keyof InputIO | 'moss_format'>> & Pick<TaggerOptions, 'moss_format'>;
 
 /** 阈值随模型变化，页面以所选模型的推荐值为准 */
 export const TAGGER_DEFAULTS: Readonly<TaggerSettings> = {
@@ -884,6 +887,7 @@ export const TAGGER_DEFAULTS: Readonly<TaggerSettings> = {
 export function buildTaggerOptions(io: InputIO, settings: Partial<TaggerSettings> = {}): TaggerOptions {
   const d = TAGGER_DEFAULTS;
   const useGpu = bool(settings.use_gpu, d.use_gpu);
+  const mossFormat = settings.hybrid_mode === true && isOneOf(MOSS_FORMATS, settings.moss_format) ? settings.moss_format : undefined;
   const categories = Array.isArray(settings.enabled_categories)
     ? [...new Set(settings.enabled_categories.filter(c => isOneOf(TAGGER_CATEGORY_KEYS, c)))]
     : [...d.enabled_categories];
@@ -900,8 +904,9 @@ export function buildTaggerOptions(io: InputIO, settings: Partial<TaggerSettings
     append_position: choice(APPEND_POSITIONS, settings.append_position, d.append_position),
     json_append_field: choice(JSON_APPEND_FIELD_KEYS, settings.json_append_field, d.json_append_field),
     replace_underscore: bool(settings.replace_underscore, d.replace_underscore),
-    output_format: choice(TAG_FILE_FORMATS, settings.output_format, d.output_format),
-    json_simplified: bool(settings.json_simplified, d.json_simplified),
+    output_format: mossFormat ? 'json' : choice(TAG_FILE_FORMATS, settings.output_format, d.output_format),
+    json_simplified: !mossFormat && bool(settings.json_simplified, d.json_simplified),
+    ...(mossFormat && { moss_format: mossFormat }),
     escape_parentheses: bool(settings.escape_parentheses, d.escape_parentheses),
     sort_by: choice(TAG_SORT_ORDERS, settings.sort_by, d.sort_by),
     existing_tags_action: choice(EXISTING_TAGS_ACTIONS, settings.existing_tags_action, d.existing_tags_action),
@@ -913,6 +918,7 @@ export function buildTaggerOptions(io: InputIO, settings: Partial<TaggerSettings
 /** tagger/mod.rs → prepare_hybrid_tags */
 export interface PrepareHybridTagsOptions {
   input_path: string;
+  moss_format?: MossFormat;
   /** 提供标签分类词表的模型 */
   model_id: string;
   file_format: TagFileFormat;
@@ -926,6 +932,7 @@ export const REQUEST_TIMEOUT_SEC = { min: -1, max: 86400, default: 300 } as cons
 /** tagger/llm_tagger.rs → start_llm_tagging */
 export interface LlmTaggerOptions {
   input_path: string;
+  moss_format?: MossFormat;
   api_endpoint: string;
   api_key: string;
   model_name: string;
@@ -957,9 +964,10 @@ export interface LlmTaggerOptions {
 export interface GbcRefineOptions extends LlmTaggerOptions {
   refine_existing: true;
   gbc: import('../utils/gbcSettings').GbcOptions;
+  moss_prompts?: Record<MossFormat, ReturnType<typeof getDefaultPrompts>>;
 }
 
-export type LlmTaggerSettings = Required<Omit<LlmTaggerOptions, keyof InputIO | 'api_endpoint' | 'api_key'>>;
+export type LlmTaggerSettings = Required<Omit<LlmTaggerOptions, keyof InputIO | 'api_endpoint' | 'api_key' | 'moss_format'>> & Pick<LlmTaggerOptions, 'moss_format'>;
 
 /** 提示词随输出格式变化，不在这里：缺省时取 getDefaultPrompts(output_format, json_simplified) */
 export const LLM_TAGGER_DEFAULTS: Readonly<Omit<LlmTaggerSettings, 'system_prompt' | 'user_prompt'>> = {
@@ -988,9 +996,10 @@ export function buildLlmTaggerOptions(
   settings: Partial<LlmTaggerSettings> = {},
 ): LlmTaggerOptions {
   const d = LLM_TAGGER_DEFAULTS;
-  const outputFormat = choice(TAG_FILE_FORMATS, settings.output_format, d.output_format);
-  const simplified = bool(settings.json_simplified, d.json_simplified);
-  const prompts = getDefaultPrompts(outputFormat, simplified);
+  const mossFormat = isOneOf(MOSS_FORMATS, settings.moss_format) ? settings.moss_format : undefined;
+  const outputFormat = mossFormat ? 'json' : choice(TAG_FILE_FORMATS, settings.output_format, d.output_format);
+  const simplified = !mossFormat && bool(settings.json_simplified, d.json_simplified);
+  const prompts = getDefaultPrompts(mossFormat ?? outputFormat, simplified);
   return {
     input_path: io.input_path,
     recursive: io.recursive === true,
@@ -1007,6 +1016,7 @@ export function buildLlmTaggerOptions(
     skip_existing: bool(settings.skip_existing, d.skip_existing),
     output_format: outputFormat,
     json_simplified: simplified,
+    ...(mossFormat && { moss_format: mossFormat }),
     request_interval_ms: int(settings.request_interval_ms, d.request_interval_ms, -1, Number.MAX_SAFE_INTEGER),
     concurrency: int(settings.concurrency, d.concurrency, 1, U32_MAX),
     request_timeout_sec: int(settings.request_timeout_sec, d.request_timeout_sec, REQUEST_TIMEOUT_SEC.min, REQUEST_TIMEOUT_SEC.max),
@@ -1016,6 +1026,7 @@ export function buildLlmTaggerOptions(
 
 /** tag_refine.rs → start_tag_refining */
 export interface TagRefineOptions {
+  moss_format?: MossFormat;
   gbc?: import('../utils/gbcSettings').GbcOptions;
   input_path: string;
   output_path: string;

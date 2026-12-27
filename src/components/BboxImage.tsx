@@ -220,7 +220,7 @@ export default function BboxImage({
                 style={{
                   pointerEvents: interactive ? 'auto' : undefined,
                   cursor: isEditable ? (isDragging ? 'grabbing' : 'move') : (onRegionSelect ? 'pointer' : undefined),
-                  zIndex: isSelected ? 30 : isHovered ? 20 : orderIdx + 1,
+                  zIndex: isDragging || (focusSelected && isSelected) ? regions.length + 1 : orderIdx + 1,
                   background: isSelected
                     ? `color-mix(in srgb, ${region.color} 14%, transparent)`
                     : isHovered

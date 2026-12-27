@@ -21,6 +21,8 @@ const EVENT: &str = "llm-tagger-progress";
 const DEFAULT_GBC_SESSION_TIMEOUT_SEC: u64 = 900;
 const UNLIMITED_GBC_SESSION_TIMEOUT_SEC: u64 = 86_400;
 static BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static TEST_BUSY_LOCK: Mutex<()> = Mutex::new(());
 static PROCESS: Mutex<Option<u32>> = Mutex::new(None);
 
 fn session_timeout(request_timeout_sec: i32) -> Duration {
@@ -319,7 +321,7 @@ pub(crate) struct Analyzer {
     _busy: crate::commands::BusyGuard,
 }
 
-fn image_oriented_size(path: &std::path::Path) -> Result<(u32, u32), String> {
+pub(crate) fn image_oriented_size(path: &std::path::Path) -> Result<(u32, u32), String> {
     use image::ImageDecoder;
     let reader = image::ImageReader::open(path)
         .map_err(|e| format!("无法读取图片：{}", e))?
@@ -370,7 +372,7 @@ impl Analyzer {
     }
 
     pub(crate) fn start_llm<R: tauri::Runtime>(app: &tauri::AppHandle<R>, options: &LlmTaggerOptions, cache_only: bool) -> Result<Self, String> {
-        let caption_requests = if options.refine_existing { 1 } else { 2 };
+        let caption_requests = if options.refine_existing || options.moss_format.is_some() { 1 } else { 2 };
         let mut init = serde_json::to_value(options).map_err(|e| e.to_string())?;
         init["cache_only"] = cache_only.into();
         Self::from_options(app, init, options.gbc.as_ref().ok_or("缺少 GBC 配置")?, &LLM_CANCELLED, options.event(), &PROCESS, caption_requests, session_timeout(options.request_timeout_sec))
@@ -775,7 +777,6 @@ for line in sys.stdin:
         assert_eq!(logs.lock().unwrap().len(), 1);
     }
 
-    static TEST_BUSY_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn initialization_failure_and_cancel_release_busy_for_retry() {

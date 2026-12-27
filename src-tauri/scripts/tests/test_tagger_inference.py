@@ -155,6 +155,27 @@ class PixaiTests(unittest.TestCase):
             tagger._log_gpu_fallback(("CUDAExecutionProvider", {"private_option": "value"}), RuntimeError("failed"))
         self.assertEqual(log.call_args_list[0].args[0], "⚠ CUDAExecutionProvider 加载失败")
 
+    def test_write_outputs_protects_moss_created_after_batch_scan(self):
+        image = self.root / "image.png"
+        path = image.with_suffix(".json")
+        tags = [{"name": "solo", "category": "general"}]
+        opts = {"output_format": "json", "tag_output_path": str(path)}
+        for doc in [{"caption": {"long": "A sign."}}, {"summary": {}, "items": []},
+                    {"bbox_coord_space": "abs_centralized", "bbox_format": "yxyx"}]:
+            for action in ("overwrite", "prepend", "append", "skip"):
+                with self.subTest(doc=doc, action=action), patch.object(tagger, "log"):
+                    raw = json.dumps(doc, indent=2)
+                    path.write_text(raw, encoding="utf-8")
+                    result = tagger._write_outputs(str(image), [.9], {
+                        **opts, "existing_tags_action": action,
+                    }, tags, {})
+                    self.assertTrue(result["skipped"])
+                    self.assertEqual(path.read_text(encoding="utf-8"), raw)
+        for previous in ('{"tags":["old"]}', '{broken'):
+            path.write_text(previous, encoding="utf-8")
+            tagger._write_outputs(str(image), [.9], opts, tags, {})
+            self.assertEqual(json.loads(path.read_text())["ai_output"]["count"], "solo")
+
     def test_write_outputs_preserves_unreadable_existing_files(self):
         image = self.root / "image.png"
         tags = [{"name": "solo", "category": "general"}]

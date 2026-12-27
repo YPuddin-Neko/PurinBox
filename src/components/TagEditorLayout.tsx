@@ -1,10 +1,10 @@
 import { useEffect, useId, useState, type CSSProperties, type MouseEvent, type ReactNode, type Ref } from 'react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, Languages, Loader2, Save, type LucideIcon } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Image as ImageIcon, Languages, Loader2, Save, ZoomIn, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { useTagStats } from '../hooks/useTagStats';
 import type { useTagTranslation } from '../hooks/useTagTranslation';
-import BboxImage from './BboxImage';
+import BboxImage, { type BboxImageProps } from './BboxImage';
 import ThumbImage from './ThumbImage';
 import { bboxRegions, type BboxRegion } from '../utils/bboxRegions';
 import ImageLightbox from './ImageLightbox';
@@ -139,7 +139,7 @@ export function OptionChips<T extends string>({ legend, options, value, onChange
 }
 
 /** 图片预览面板：文件名、上一张/下一张、缩略图，点击图片看大图 */
-export function ImagePreviewPane({ path, filename, index, total, onPrev, onNext, badge, style, ref }: {
+export function ImagePreviewPane({ path, filename, index, total, onPrev, onNext, badge, style, ref, regionEditor }: {
   /** 当前选中的图片；未选中时不传 */
   path?: string;
   filename?: string;
@@ -152,26 +152,34 @@ export function ImagePreviewPane({ path, filename, index, total, onPrev, onNext,
   /** 外框尺寸：flex 比例或固定高度 */
   style?: CSSProperties;
   ref?: Ref<HTMLDivElement>;
+  regionEditor?: Pick<BboxImageProps, 'regions' | 'selectedRegion' | 'hoveredRegion' | 'onRegionSelect' | 'onRegionHover' | 'onRegionBoxChange'>;
 }) {
   const { t } = useTranslation();
   const [zoomed, setZoomed] = useState(false);
   const [regionState, setRegionState] = useState<{ path?: string; regions: BboxRegion[] }>({ regions: [] });
   const [showRegions, setShowRegions] = useState(true);
-  const regions = regionState.path === path ? regionState.regions : [];
+  const regions = regionEditor?.regions ?? (regionState.path === path ? regionState.regions : []);
+  const editing = !!regionEditor;
   useEffect(() => {
+    if (editing) return;
     let alive = true;
     if (path) void invoke<unknown>('load_image_regions', { path }).then(value => {
       if (alive) setRegionState({ path, regions: bboxRegions(value) });
     }).catch(() => { if (alive) setRegionState({ path, regions: [] }); });
     return () => { alive = false; };
-  }, [path]);
+  }, [path, editing]);
+  useEffect(() => { if (regionEditor?.selectedRegion) setShowRegions(true); }, [regionEditor?.selectedRegion]);
   return (
     <div ref={ref} className="tag-card" style={style}>
       <TagPanelHeader icon={ImageIcon} color="var(--color-accent-primary)" title={t('tagEditor.preview')}
         extra={<>{filename && <span className="tag-panel-note">{filename}</span>}{badge}</>}>
-        {regions.length > 0 && <button type="button" className="btn btn-ghost btn-sm" aria-pressed={showRegions} onClick={() => setShowRegions(v => !v)}>{t('gbc.regionBoxes')}</button>}
+        {!editing && regions.length > 0 && <button type="button" className="btn btn-ghost btn-sm" aria-pressed={showRegions} onClick={() => setShowRegions(v => !v)}>{t('gbc.regionBoxes')}</button>}
         {total > 0 && (
           <div className="tag-preview-nav">
+            {editing && regions.length > 0 && <button type="button" className={`gbc-toolbar-btn ${showRegions ? 'is-active' : ''}`}
+              aria-pressed={showRegions} onClick={() => setShowRegions(v => !v)}>{t('gbc.regionBoxes')}</button>}
+            {editing && <button type="button" className="btn btn-ghost btn-sm" aria-label={t('pages.imagePreview')}
+              onClick={() => setZoomed(true)}><ZoomIn size={14} /></button>}
             <button type="button" className="btn btn-ghost btn-sm" onClick={onPrev} disabled={index <= 0}>
               <ChevronLeft style={{ width: 14, height: 14 }} />
             </button>
@@ -184,7 +192,8 @@ export function ImagePreviewPane({ path, filename, index, total, onPrev, onNext,
       </TagPanelHeader>
       <div className="tag-preview-body">
         {path ? (
-          regions.length ? <BboxImage key={path} src={convertFileSrc(path)} alt={filename ?? ''} regions={showRegions ? regions : []} onClick={() => setZoomed(true)} /> :
+          regions.length || editing ? <BboxImage key={path} src={convertFileSrc(path)} alt={filename ?? ''} {...regionEditor}
+            focusSelected={editing} regions={showRegions ? regions : []} onClick={() => setZoomed(true)} /> :
           <ThumbImage path={path} maxEdge={1024} alt={filename} draggable={false} onClick={() => setZoomed(true)}
             style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', cursor: 'zoom-in' }} />
         ) : (

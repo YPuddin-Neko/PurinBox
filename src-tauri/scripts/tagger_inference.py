@@ -591,6 +591,15 @@ def _merge_append_tags_json(data, append_list, simplified, position, field="tags
     return data
 
 
+def _is_moss_document(data):
+    if not isinstance(data, dict):
+        return False
+    caption = data.get("caption")
+    return ("bbox_coord_space" in data or "bbox_format" in data
+            or ("summary" in data and "items" in data)
+            or (isinstance(caption, dict) and any(key in caption for key in ("long", "medium", "short"))))
+
+
 def _write_outputs(image_path, probs, opts, tags, category_thresholds):
     selected_tags, selected_flat = select_tags(probs, tags, opts, category_thresholds)
     append_list = _split_tags(opts.get("append_tags", ""))
@@ -598,19 +607,30 @@ def _write_outputs(image_path, probs, opts, tags, category_thresholds):
     action = opts.get("existing_tags_action", "overwrite")
     path = Path(opts["tag_output_path"])
     # 空文件不算已有标签（与 Rust 的 has_label 一致），按新文件写
-    merging = action in ("prepend", "append") and path.is_file() and path.stat().st_size > 0
+    has_label = path.is_file() and path.stat().st_size > 0
+    merging = action in ("prepend", "append") and has_label
     reply = {"image_path": image_path, "tag_count": 0, "skipped": True}
     if opts.get("output_format", "txt") == "json":
         simplified = opts.get("json_simplified", False)
         try:
-            existing = None
+            # Rust 扫描后到模型返回前，其他任务可能已写入 MOSS 标注。
+            if merging or (has_label and not opts.get("hybrid_mode")):
+                try:
+                    with open(path, "r", encoding="utf-8-sig") as stream:
+                        existing = json.load(stream)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # 合并依赖原文；明确覆盖时，损坏的旧文件仍可重新生成。
+                    if action != "overwrite":
+                        raise
+                    existing = None
+                if _is_moss_document(existing):
+                    log(f"已跳过 {path.name}（已有 MOSS 标注）")
+                    return reply
             if merging:
-                with open(path, "r", encoding="utf-8") as stream:
-                    existing = json.load(stream)
                 # 按已有文件的布局合并：两种布局混在一个文件里，编辑器打不开
                 simplified = _existing_json_simplified(existing, simplified)
             data = _build_simplified_json(selected_tags) if simplified else _build_structured_json(selected_tags)
-            if existing is not None:
+            if merging:
                 data = _fill_json(existing, data)
             if append_list:
                 data = _merge_append_tags_json(

@@ -66,10 +66,7 @@
 
 /* Dropdown */
 .cs-dropdown {
-  position: absolute;
-  top: calc(100% + 5px);
-  left: 0;
-  right: 0;
+  position: fixed;
   z-index: 1000;
   max-height: 220px;
   overflow-y: auto;
@@ -85,6 +82,48 @@
 .cs-dropdown.cs-flip-up {
   transform-origin: bottom center;
   animation: dropdownUp 160ms var(--ease-out-expo);
+}
+
+.cs-grouped {
+  container-type: inline-size;
+}
+
+.cs-grouped .cs-option {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: 18px;
+}
+
+.cs-grouped .cs-option:focus-visible {
+  outline: 1px solid var(--color-accent-primary);
+  outline-offset: -1px;
+}
+
+.cs-group-toggle .cs-option-label {
+  font-weight: 600;
+}
+
+.cs-group-toggle[aria-expanded="true"] .cs-arrow {
+  color: var(--color-accent-primary);
+}
+
+.cs-group-options {
+  margin-left: 14px;
+  padding-left: 4px;
+  border-left: 1px solid var(--color-border);
+}
+
+@container (max-width: 155px) {
+  .cs-group-options {
+    margin-left: 6px;
+    padding-left: 2px;
+  }
+  .cs-grouped .cs-group-options .cs-option {
+    padding-inline: 5px;
+    gap: 3px;
+  }
 }
 
 .cs-dropdown::-webkit-scrollbar {

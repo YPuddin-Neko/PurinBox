@@ -22,6 +22,7 @@ await build({
     import { useGbcModels } from './src/hooks/useGbcOptions';
     function HybridTaggerTab() { return <HybridTab gbcModels={useGbcModels()} />; }
     export * from './src/utils/hybridPresets';
+    export { tagOutputOptions, TAG_OUTPUT_CHOICES } from './src/utils/taggerOptions';
     export const render = () => renderToStaticMarkup(<HybridTaggerTab />);
   `, loader: 'tsx', resolveDir: root },
   bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', outfile,
@@ -265,6 +266,99 @@ test('GBC checkbox survives preset round-trip and explicit disabling', () => {
  assert.equal(lib.applyHybridPreset(saved, base, true).gbcEnabled,true);
  assert.equal(lib.applyHybridPreset({...saved,gbcEnabled:false},{...base,gbcEnabled:true},true).gbcEnabled,false);
  assert.equal(lib.applyHybridPreset({id:'old',name:'old',prompt:'old'},{...base,gbcEnabled:true},true).gbcEnabled,true);
+});
+
+test('grouped output choices expose only the formats each tagger can write', () => {
+  const options = mode => lib.tagOutputOptions(key => key, mode);
+  assert.deepEqual(options('hybrid').map(o => [o.group, o.value]), [
+    ['TXT', 'txt'], ['TXT', 'txt_caption'], ['JSON', 'json'], ['JSON', 'json_simplified'],
+    ['JSON', 'moss_caption'], ['JSON', 'moss_layout'],
+  ]);
+  assert.deepEqual(options('vlm').map(o => o.value), [...lib.TAG_OUTPUT_CHOICES]);
+  assert.deepEqual(options('local').map(o => o.value), ['txt', 'json', 'json_simplified']);
+});
+
+test('TXT captions keep their preset after deletion and never send a synthetic format', () => {
+  const caption = lib.selectHybridOutput('txt_caption', undefined, 'txt', 'deleted', {});
+  assert.equal(caption.outputFormat, 'txt');
+  assert.equal(caption.presetId, 'builtin_caption');
+  assert.equal(caption.prompt, lib.hybridBuiltinPreset('builtin_caption', 'txt').prompt);
+  const tags = lib.selectHybridOutput('txt', lib.hybridBuiltinPreset('builtin_caption', 'txt'), 'txt', caption.prompt, {});
+  assert.equal(tags.presetId, 'builtin_full');
+  assert.equal(tags.prompt, lib.defaultHybridPrompt('txt'));
+});
+
+test('changing output refreshes copied default prompts and isolates edits by schema', () => {
+  const preset = { id: 'mine', name: 'Tags', prompt: lib.defaultHybridPrompt('txt') };
+  for (const format of ['json', 'json_simplified']) {
+    assert.equal(lib.selectHybridOutput(format, preset, 'txt', preset.prompt, {}).prompt, lib.defaultHybridPrompt(format));
+    assert.equal(lib.selectHybridOutput(format, preset, 'txt', 'edited', {}).prompt, 'edited');
+  }
+  const edits = {
+    [lib.hybridPromptKey('builtin_moss_caption', 'moss_caption')]: 'caption edit',
+    [lib.hybridPromptKey('builtin_caption', 'txt')]: 'plain text edit',
+  };
+  const current = lib.hybridBuiltinPreset('builtin_moss_layout', 'moss_layout');
+  const change = choice => lib.selectHybridOutput(choice, current, 'moss_layout', current.prompt, edits);
+  assert.equal(change('moss_caption').prompt, 'caption edit');
+  assert.equal(change('txt_caption').prompt, 'plain text edit');
+  assert.equal(change('txt').prompt, lib.defaultHybridPrompt('txt'));
+});
+
+test('MOSS presets preserve the format, prompt and GBC choice without leaking into old presets', () => {
+  for (const format of ['moss_caption', 'moss_layout']) {
+    const presetId = 'builtin_' + format;
+    const builtin = lib.hybridBuiltinPreset(presetId, 'txt');
+    const selected = lib.applyHybridPreset(builtin, configured, true);
+    assert.equal(selected.outputFormat, format);
+    assert.match(selected.prompt, format === 'moss_caption' ? /"watermark"/ : /"bbox_coord_space"/);
+    assert.match(selected.prompt, /\{tags\}/);
+    assert.deepEqual(lib.restoreHybridSelection({ outputFormat: format }, []),
+      { presetId, outputFormat: format, prompt: selected.prompt });
+    const edited = { ...selected, gbcEnabled: true, prompt: 'Edited ' + selected.prompt };
+    const saved = lib.saveHybridPreset([], 'Mine', 'mine', edited, {});
+    assert.deepEqual(lib.applyHybridPreset(saved[0], base, true), edited);
+    assert.equal(lib.restoreHybridSelection({ ...edited, presetId: 'mine' }, saved).prompt, edited.prompt);
+    assert.equal(lib.restoreHybridSelection({ ...edited, presetId: 'deleted' }, []).prompt, selected.prompt);
+    for (const id of ['builtin_full', 'builtin_sort', 'builtin_nl']) {
+      const next = lib.applyHybridPreset(lib.hybridBuiltinPreset(id, format), selected, true);
+      assert.equal(next.outputFormat, 'json');
+      assert.doesNotMatch(next.prompt, /MOSS/);
+    }
+    assert.equal(lib.applyHybridPreset({ id: 'legacy', name: 'legacy', prompt: 'Old' }, selected, true).outputFormat, 'json');
+  }
+});
+
+test('MOSS hybrid dispatch reuses ordinary inputs and sends the selected schema across all phases', async () => {
+  const oldStorage = globalThis.localStorage, oldWindow = globalThis.window;
+  try {
+    globalThis.window = { dispatchEvent() {} };
+    for (const format of ['moss_caption', 'moss_layout']) for (const gbcEnabled of [true, false]) {
+      const saved = { modelId: 'fixture-local', presetId: 'builtin_' + format, outputFormat: format,
+        gbcEnabled, preferExisting: true, skipExisting: true, concurrency: '3' };
+      globalThis.localStorage = { getItem: key => key === 'hybrid_tagger_settings_v1' ? JSON.stringify(saved) : null, setItem() {} };
+      globalThis.hybridFixture = { calls: [] };
+      const html = lib.render();
+      assert.match(html, format === 'moss_caption' ? /MOSS Caption JSON/ : /MOSS Layout JSON/);
+      await globalThis.hybridFixture.start();
+      const calls = globalThis.hybridFixture.calls;
+      assert.deepEqual(calls.map(c => c.command), ['prepare_hybrid_tags', 'start_tagging', 'start_tag_refining']);
+      const [prepare, tag, refine] = calls.map(c => c.args.options);
+      for (const phase of [prepare, tag, refine]) {
+        assert.equal(phase.moss_format, format);
+        assert.equal(phase.file_format ?? phase.output_format, 'json');
+      }
+      assert.equal(refine.prompt, lib.defaultHybridPrompt(format));
+      assert.equal(refine.gbc?.content_type, gbcEnabled ? 'caption' : undefined);
+      assert.equal(refine.skip_existing_labels, true);
+      assert.equal(refine.concurrency, 3);
+      for (const key of ['caption_mode', 'nl_only', 'preserve_tags']) assert.equal(refine[key], false);
+    }
+  } finally {
+    globalThis.localStorage = oldStorage;
+    globalThis.window = oldWindow;
+    delete globalThis.hybridFixture;
+  }
 });
 
 test('GBC checkbox reaches the real refine command only for natural-language output modes', async () => {

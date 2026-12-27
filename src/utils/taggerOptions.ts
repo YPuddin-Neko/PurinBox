@@ -5,9 +5,11 @@
  */
 import {
   JSON_APPEND_FIELD_KEYS,
+  MOSS_FORMATS,
   TAGGER_CATEGORY_KEYS,
   isOneOf,
   type JsonAppendField,
+  type MossFormat,
   type TagFileFormat,
   type TaggerCategory,
 } from '../api/commandOptions';
@@ -91,11 +93,30 @@ export const JSON_APPEND_FIELDS: readonly JsonAppendFieldDef[] =
 
 // ── 输出格式 ──
 
-/** 界面上的三选一输出格式；提交时拆成 output_format + json_simplified */
-export type TagOutputChoice = 'txt' | 'json' | 'json_simplified';
+export const TAG_OUTPUT_CHOICES = ['txt', 'json', 'json_simplified', ...MOSS_FORMATS] as const;
+export type TagOutputChoice = (typeof TAG_OUTPUT_CHOICES)[number];
 
-export function splitOutputFormat(choice: TagOutputChoice): { output_format: TagFileFormat; json_simplified: boolean } {
-  return { output_format: choice === 'txt' ? 'txt' : 'json', json_simplified: choice === 'json_simplified' };
+export const MOSS_OUTPUT_OPTIONS = [
+  { value: 'moss_caption', label: 'MOSS Caption JSON', group: 'JSON', menuLabel: 'MOSS Caption' },
+  { value: 'moss_layout', label: 'MOSS Layout JSON', group: 'JSON', menuLabel: 'MOSS Layout' },
+] as const;
+
+export const tagOutputOptions = (t: (key: string) => string, mode: 'local' | 'vlm' | 'hybrid') => [
+  ...(mode === 'hybrid' ? [
+    { value: 'txt', label: t('hybridTagger.formatTxt'), group: 'TXT', menuLabel: t('hybridTagger.txtTags') },
+    { value: 'txt_caption', label: t('hybridTagger.formatTxtCaption'), group: 'TXT', menuLabel: t('hybridTagger.txtCaption') },
+  ] : [{ value: 'txt', label: 'TXT' }]),
+  { value: 'json', label: t('hybridTagger.formatJson'), group: 'JSON', menuLabel: t('aiTagger.fullFormat') },
+  { value: 'json_simplified', label: t('hybridTagger.formatJsonSimplified'), group: 'JSON', menuLabel: t('aiTagger.simplified') },
+  ...(mode === 'local' ? [] : MOSS_OUTPUT_OPTIONS),
+];
+
+export function splitOutputFormat(choice: TagOutputChoice): { output_format: TagFileFormat; json_simplified: boolean; moss_format?: MossFormat } {
+  return {
+    output_format: choice === 'txt' ? 'txt' : 'json',
+    json_simplified: choice === 'json_simplified',
+    ...(isOneOf(MOSS_FORMATS, choice) && { moss_format: choice }),
+  };
 }
 
 // ── LLM 请求参数 ──
