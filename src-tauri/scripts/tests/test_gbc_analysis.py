@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
-from gbc_worker import AnalysisReplies, BatchStages, analyze_graph
+from gbc_worker import AnalysisReplies, BatchStages, analyze_graph, api_error, classify_vlm_response
 from kohakugbc.engines.vlm.api import ChatAdapter
 from kohakugbc.nodes.specs import parse
 from kohakugbc.nodes.root import image_root
@@ -102,6 +102,38 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(emit.call_count, 2)
             BatchStages().log('正在分析全图、区域和对象关系')
             self.assertEqual(emit.call_count, 3)
+
+    def test_error_summary_keeps_request_id_and_engine_backoff(self):
+        from togeari.core.contracts.results import UnitError
+        for status in (429, 503):
+            response = httpx.Response(status, request=httpx.Request('POST', 'http://localhost/v1'),
+                headers={'Retry-After':'7', 'X-Oneapi-Request-Id':'req-service'},
+                json={'error':{'message':'模型服务暂时不可用'}})
+            result = classify_vlm_response(response)
+            self.assertIsInstance(result, UnitError)
+            self.assertEqual(result.retry_after, 7)
+            self.assertRegex(str(result.error), f'{status}.*模型服务暂时不可用.*req-service')
+
+    def test_error_summary_does_not_echo_images_or_credentials(self):
+        request = httpx.Request('POST', 'http://localhost/v1?key=private',
+                                headers={'Authorization':'Bearer fixture-key'})
+        for msg in ('invalid fixture-key', 'Authorization: Bearer private', 'Prompt：private',
+                    'api_key is private', 'data:image/png;base64,private', '<html>private</html>'):
+            error = api_error(httpx.Response(400, request=request,
+                extensions={'reason_phrase': b'private'},
+                json={'error':{'message':msg, 'code':'invalid_request'}, 'request_id':'req-1'}))
+            self.assertRegex(error, '400 Bad Request.*invalid_request.*req-1')
+            self.assertNotRegex(error, 'private|fixture-key|图像细节')
+        validation = "27 validation errors:\nrole error\n" + "A" * 131072 + (
+            "\n'loc': ('body', 'image_url', 'detail') (request id: req-2)")
+        error = api_error(httpx.Response(400, request=request, json={'error':{'message':validation}}))
+        self.assertRegex(error, '400.*image_url.detail.*high.*req-2')
+        self.assertLess(len(error), 150)
+        self.assertNotIn('role', error)
+        extra = {'detail': [{'type':'extra_forbidden', 'loc':['body','image_url','detail'], 'input':'private'}]}
+        error = api_error(httpx.Response(422, request=request, json=extra))
+        self.assertRegex(error, '422.*image_url.detail.*不指定')
+        self.assertNotRegex(error, 'high|private')
 
 if __name__ == '__main__':
     unittest.main()

@@ -176,7 +176,7 @@ pub async fn start_tag_refining(
 /// 收尾时归集问题文件并发唯一的终态 done
 async fn refine_dataset<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    options: TagRefineOptions,
+    mut options: TagRefineOptions,
     client: reqwest::Client,
 ) -> Result<LlmBatchResult, String> {
     super::begin_run(EVENT);
@@ -217,6 +217,7 @@ async fn refine_dataset<R: tauri::Runtime>(
         }
     }
     let moss_skipped = Arc::new(moss_skipped);
+    llm_client::adapt_image_detail(app, EVENT, &options.model_name, &mut options.image_detail);
     let analyzer = if options.gbc.is_some() && moss_skipped.len() < files.len() {
         let (worker_app, config) = (app.clone(), options.clone());
         let skip_existing = options.hybrid_mode && options.skip_existing_labels;
@@ -2170,6 +2171,9 @@ mod e2e_tests {
                 else { make_options(server.url.clone()) };
             options.image_size = 2048;
             options.image_detail = "original".into();
+            if format == "json" {
+                options.model_name = "基元律动/deepseek-v4.1-flash-1214".into();
+            }
             options.input_path = root.to_string_lossy().into_owned();
             options.output_path = options.input_path.clone();
             options.hybrid_mode = true;
@@ -2212,6 +2216,14 @@ mod e2e_tests {
                 }
                 assert_eq!(requests.len(), 4);
                 assert!(requests[0].header("x-gbc-request").is_some());
+                assert_eq!(messages.iter().filter(|m| m.contains("图像细节")).count(), usize::from(format == "json"));
+                for request in &requests {
+                    let body = request.json();
+                    let image = body["messages"].as_array().unwrap().iter()
+                        .filter_map(|m| m["content"].as_array()).flatten()
+                        .find_map(|part| part.get("image_url")).unwrap();
+                    assert_eq!(image["detail"], if format == "json" { "high" } else { "original" });
+                }
                 let captions: Vec<_> = requests.iter().filter(|req| req.header("x-gbc-request").is_none()).collect();
                 assert_eq!(captions.len(), 2);
                 for request in captions {

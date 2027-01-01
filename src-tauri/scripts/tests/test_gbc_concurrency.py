@@ -40,7 +40,13 @@ class ConcurrentWorkerTests(unittest.TestCase):
                     time.sleep(.3 if colour == 'red' else .15)
                     text = 'malformed' if colour == 'red' and attempt == 1 else json.dumps({
                         'detailed_caption':f'A {colour} square.', 'concise_caption':f'{colour} square.', 'elements':[]})
-                    data = json.dumps({'choices':[{'message':{'content':text}, 'finish_reason':'stop'}]}).encode()
+                    if colour == 'green':
+                        data = json.dumps({'error':{'message':"27 validation errors:\n"
+                            "role: invalid\ninput: data:image/jpeg;base64,PRIVATE\n"
+                            "('body', 'messages', 1, 'image_url', 'detail')\n"
+                            "Input should be 'auto', 'low' or 'high' (request id: green-400)"}}).encode()
+                    else:
+                        data = json.dumps({'choices':[{'message':{'content':text}, 'finish_reason':'stop'}]}).encode()
                     self.send_response(400 if colour == 'green' else 200)
                     self.send_header('Content-Type','application/json')
                     self.send_header('Content-Length',str(len(data)))
@@ -143,7 +149,11 @@ worker.main()
                         send({'cmd':'process','id':'12','path':str(root/'blue.png')})
                         results = receive_terminal(2)
                         self.assertEqual(results['11']['type'],'error')
-                        self.assertIn('400',results['11']['message'])
+                        error = results['11']['message']
+                        for word in ('400', 'image_url.detail', 'green-400'):
+                            self.assertIn(word, error)
+                        for word in ('no_reply', 'role', 'PRIVATE', 'data:image', 'ValueError'):
+                            self.assertNotIn(word, error)
                         self.assertEqual(results['12']['type'],'result')
                         self.assertEqual(logs.count('正在分析全图、区域和对象关系'),1)
                         self.assertEqual(logs.count('正在启动 GBC 分析引擎'),1)

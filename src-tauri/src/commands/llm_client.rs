@@ -14,6 +14,21 @@ use std::time::{Duration, Instant};
 /// 发给 VLM 的图片最长边，`image_data_url` 收到 0 时用它
 const DEFAULT_IMAGE_MAX_SIDE: u32 = 1024;
 
+/// 只调整本轮任务。网关的模型名可以带有渠道前缀。
+pub(crate) fn adapt_image_detail<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: &'static str,
+    model: &str,
+    detail: &mut String,
+) {
+    let id = model.trim().rsplit('/').next().unwrap_or_default();
+    if detail.trim() == "original" && id.eq_ignore_ascii_case("deepseek-v4.1-flash-1214") {
+        *detail = "high".into();
+        super::ProgressEvent::new("info", "为兼容当前模型，本次打标的图像细节从 original 调整为 high")
+            .emit(app, event);
+    }
+}
+
 /// 节流等待期间检查取消标志的间隔
 const THROTTLE_POLL: Duration = Duration::from_millis(200);
 
@@ -251,10 +266,107 @@ fn content_text(content: Option<serde_json::Value>) -> Option<String> {
     }
 }
 
+fn safe_api_text<'a>(text: &'a str, api_key: &str) -> Option<&'a str> {
+    let text = text.lines().next()?.trim();
+    if text.is_empty() || text.chars().take(181).count() > 180
+        || text.contains(['{', '}', '[', ']', '<', '>', '?', '='])
+        || text.chars().any(char::is_control)
+        || (!api_key.is_empty() && text.contains(api_key))
+        || text.split_whitespace().any(|word| word.is_ascii() && word.len() > 64)
+    {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let unsafe_parts = [
+        "://", "data:", "base64", "bearer", "authorization", "sk-", "api key",
+        "api_key", "api-key", "apikey", "password", "secret", "token:", "prompt", "input:",
+        "content:", "messages:", "request body", "提示词", "密钥",
+    ];
+    (!unsafe_parts.iter().any(|part| lower.contains(part))).then_some(text)
+}
+
+/// New API 会在错误末尾附加 (request id: …)，即使前面是多行参数校验信息。
+fn split_request_id(message: &str) -> (&str, Option<&str>) {
+    let suffix = message.trim_end().strip_suffix(')').and_then(|s| s.rsplit_once('('));
+    if let Some((reason, id)) = suffix.and_then(|(reason, part)| {
+        let (key, id) = part.split_once(':')?;
+        key.trim().eq_ignore_ascii_case("request id").then_some((reason, id))
+    }) {
+        return (reason.trim_end(), Some(id.trim()));
+    }
+    (message, None)
+}
+
+/// 只摘取错误字段，禁止把上游回显的图文请求、验证对象或整页 HTML 写入日志。
+async fn api_error(response: reqwest::Response, api_key: &str) -> ChatError {
+    let status = response.status();
+    let valid_id = |id: &&str| {
+        !id.is_empty() && id.len() <= 96 && !id.to_ascii_lowercase().starts_with("sk-")
+            && (api_key.is_empty() || !id.contains(api_key))
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let header_id = ["new-api-request-id", "x-new-api-request-id", "x-oneapi-request-id", "x-request-id"]
+        .into_iter()
+        .filter_map(|name| response.headers().get(name)?.to_str().ok())
+        .find(valid_id)
+        .map(str::to_owned);
+    let root = match response.bytes().await {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into()),
+        Err(_) => "读取错误响应失败".into(),
+    };
+    let error = root.get("error").unwrap_or(&root);
+    let code = error["code"].as_str();
+    if matches!(code, Some("content_filter" | "content_policy_violation" | "ResponsibleAIPolicyViolation" | "safety")) {
+        return ChatError::ContentFilter;
+    }
+
+    let message = error["message"].as_str()
+        .or_else(|| error["detail"].as_str())
+        .or_else(|| error.as_str())
+        .unwrap_or_default();
+    let (message, suffix_id) = split_request_id(message);
+    let request_id = header_id.as_deref().or_else(|| {
+        [root["request_id"].as_str(), error["request_id"].as_str(), suffix_id]
+            .into_iter().flatten().find(valid_id)
+    });
+
+    // 联合类型校验会先列出 role 等无关分支的错误，只匹配明确指向图像细节的字段。
+    let detail_error = error["detail"].as_array().and_then(|errors| errors.iter().find(|e| {
+        e["loc"].as_array().is_some_and(|loc| matches!(loc.as_slice(),
+            [.., field, name] if field == "image_url" && name == "detail"))
+    }));
+    let reason = if matches!(status.as_u16(), 400 | 422) && (
+        error["param"].as_str().is_some_and(|s| s.ends_with("image_url.detail"))
+        || detail_error.is_some() || message.contains("image_url.detail")
+        || message.contains("'image_url', 'detail'")
+    ) {
+        if detail_error.is_some_and(|e| e["type"] == "extra_forbidden")
+            || message.contains("extra_forbidden") || code == Some("unknown_parameter")
+            || message.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("unknown"))
+        {
+            "图像细节（image_url.detail）不受支持，请选择“不指定”"
+        } else {
+            "图像细节（image_url.detail）不受支持，请选择“高（high）”或“不指定”"
+        }
+    } else if message.contains("validation error") || error["detail"].is_array() {
+        "请求参数校验失败"
+    } else {
+        safe_api_text(message, api_key)
+            .or_else(|| code.and_then(|s| safe_api_text(s, api_key)))
+            .unwrap_or("服务端未返回可显示的错误说明")
+    };
+    let mut summary = format!("API 错误 ({status}): {reason}");
+    if let Some(id) = request_id {
+        summary.push_str(&format!(" · 请求 ID {id}"));
+    }
+    ChatError::Other(summary)
+}
+
 /// 发一次 Chat Completions 请求。
 ///
 /// 依次：节流等待（取消返回 `Cancelled`）→ POST `{endpoint}/chat/completions` →
-/// 非 2xx 带上响应体报错 → 取第一个 choice → 审核拒绝返回 `ContentFilter` →
+/// 非 2xx 返回安全的错误摘要 → 取第一个 choice → 审核拒绝返回 `ContentFilter` →
 /// content 为空时取 reasoning_content，两者都为空报错。
 ///
 /// 请求发出后不再观察取消：要中途放弃，调用方用 `select!` 包住整个单项任务（`llm_batch` 即如此）。
@@ -288,23 +400,14 @@ pub(crate) async fn chat_completion(
     let response = request
         .send()
         .await
-        .map_err(|e| ChatError::Other(format!("API 请求失败: {}", e)))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        // 只按服务商明确的错误码判安全拦截；鉴权、限流和服务故障仍是执行错误。
-        if let Ok(error) = serde_json::from_str::<serde_json::Value>(&body) {
-            let code = error.pointer("/error/code").and_then(serde_json::Value::as_str);
-            if matches!(code, Some("content_filter" | "content_policy_violation" | "ResponsibleAIPolicyViolation" | "safety")) {
-                return Err(ChatError::ContentFilter);
-            }
-        }
-        return Err(ChatError::Other(format!("API 错误 ({}): {}", status, body)));
+        .map_err(|e| ChatError::Other(format!("API 请求失败: {}", e.without_url())))?;
+    if !response.status().is_success() {
+        return Err(api_error(response, params.api_key).await);
     }
     let parsed: ChatResponse = response
         .json()
         .await
-        .map_err(|e| ChatError::Other(format!("解析响应失败: {}", e)))?;
+        .map_err(|e| ChatError::Other(format!("解析响应失败: {}", e.without_url())))?;
     let choice = parsed
         .choices
         .into_iter()
@@ -365,16 +468,14 @@ pub(crate) async fn list_models(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("请求模型列表失败: {:?}", e))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("API 错误 ({}): {}", status, body));
+        .map_err(|e| format!("请求模型列表失败: {:?}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(api_error(response, api_key).await.to_string());
     }
     let models: ModelsResponse = response
         .json()
         .await
-        .map_err(|e| format!("解析模型列表失败: {}", e))?;
+        .map_err(|e| format!("解析模型列表失败: {}", e.without_url()))?;
     let mut ids: Vec<String> = models.data.into_iter().map(|m| m.id).collect();
     ids.sort();
     Ok(ids)
@@ -828,6 +929,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validation_logs_identify_the_field_and_request_without_echoing_the_image() {
+        let message = format!(
+            "27 validation errors:\nrole must be system\ninput: data:image/jpeg;base64,{}\n\
+             'loc': ('body', 'messages', 1, 'image_url', 'detail') (request id: req-42)",
+            "A".repeat(128 * 1024)
+        );
+        let server = serve_status("400 Bad Request", "application/json",
+            json!({"error":{"message":message}}).to_string().into_bytes());
+        let err = ask(&server.url).await.unwrap_err().to_string();
+        assert!(err.contains("400") && err.contains("image_url.detail") && err.contains("high"));
+        assert!(err.ends_with("请求 ID req-42"));
+        assert!(!err.contains("role") && !err.contains("base64") && err.len() < 300);
+
+        let server = serve_status("422 Unprocessable Entity", "application/json",
+            json!({"detail":[{"loc":["body","image_url","detail"],"input":"secret"}]}).to_string().into_bytes());
+        let err = ask(&server.url).await.unwrap_err().to_string();
+        assert!(err.contains("image_url.detail") && !err.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn api_errors_keep_safe_reasons_and_request_ids() {
+        let server = serve_status("503 Service Unavailable", "application/json",
+            json!({"error":{"message":"模型服务暂时不可用","request_id":"upstream.32"}}).to_string().into_bytes());
+        let err = ask(&server.url).await.unwrap_err().to_string();
+        assert!(err.contains("503") && err.contains("模型服务暂时不可用") && err.ends_with("upstream.32"));
+
+        let server = serve_status("403 Forbidden", "application/json",
+            br#"{"error":{"code":"content_filter","message":"blocked"}}"#.to_vec());
+        assert_eq!(ask(&server.url).await, Err(ChatError::ContentFilter));
+
+        let server = serve_status("400 Bad Request", "application/json",
+            br#"{"error":{"message":"invalid temperature"},"request_id":"req-other"}"#.to_vec());
+        let err = ask(&server.url).await.unwrap_err().to_string();
+        assert!(err.contains("invalid temperature") && err.ends_with("req-other") && !err.contains("图像细节"));
+    }
+
+    #[tokio::test]
+    async fn model_list_errors_do_not_expose_sensitive_response_data() {
+        use std::io::Write;
+        for reason in [
+            "Authorization: Bearer private", "api_key: private", "https://example.com/?key=private",
+            "data:image/png;base64,private", "prompt: private", "echo sk-test",
+            "Prompt：private", "api_key is private",
+        ] {
+            let server = crate::commands::test_support::serve_once(move |stream, _, _| {
+                let body = json!({"error":{"message":reason,"code":"auth_failed"}}).to_string();
+                write!(stream, "HTTP/1.1 401 Unauthorized\r\nNew-Api-Request-Id: SK-private\r\nX-Oneapi-Request-Id: req-123\r\n\
+                    Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+            });
+            let err = list_models(&client(), &server.url, "sk-test").await.unwrap_err();
+            assert!(err.contains("401") && err.ends_with("req-123") && err.contains("auth_failed"));
+            assert!(!err.contains("private") && !err.contains("sk-test"));
+        }
+    }
+
+    #[tokio::test]
     async fn cancel_during_throttle_skips_the_request() {
         let throttle = RequestThrottle::new(60_000);
         let cancel = AtomicBool::new(false);
@@ -962,6 +1119,24 @@ mod tests {
         std::fs::write(&garbage, b"definitely not an image").unwrap();
         let err = image_data_url(&garbage, 512).unwrap_err();
         assert!(err.starts_with("无法解码图片"), "{err}");
+    }
+
+    #[test]
+    fn image_detail_compatibility_is_scoped_to_model_and_original() {
+        let app = tauri::test::mock_app();
+        for (model, selected, expected) in [
+            ("基元律动/deepseek-v4.1-flash-1214", "original", "high"),
+            ("DeepSeek-V4.1-Flash-1214", "original", "high"),
+            ("deepseek-v4.1-flash-1214", "", ""),
+            ("deepseek-v4.1-flash-1214", "auto", "auto"),
+            ("deepseek-v4.1-flash-1214", "low", "low"),
+            ("deepseek-v4.1-flash-1214-other", "original", "original"),
+            ("another-model", "original", "original"),
+        ] {
+            let mut detail = selected.to_owned();
+            adapt_image_detail(app.handle(), "detail-test", model, &mut detail);
+            assert_eq!(detail, expected, "{model} {selected}");
+        }
     }
 
     #[test]

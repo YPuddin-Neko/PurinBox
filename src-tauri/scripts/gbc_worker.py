@@ -3,10 +3,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
 import queue
+from http.client import responses as http_reasons
 from pathlib import Path
 
 from gbc_export import graph_document, layout_document, layout_from_graph
@@ -82,6 +84,72 @@ def clean_json(text):
     return json.loads(text)
 
 
+def api_error(response):
+    """只保留简短的错误原因和请求 ID，校验错误的 input 可能包含整张图片。"""
+    try:
+        data = response.json()
+    except ValueError:
+        data = response.text[:256]
+    root = data if isinstance(data, dict) else {}
+    error = root.get('error', data)
+    fields = error if isinstance(error, dict) else {}
+    detail = fields.get('detail')
+    message = fields.get('message') or detail or error
+    message = message if isinstance(message, str) else ''
+    suffix = re.search(r'\(request id:\s*([\w.-]{1,96})\)\s*$', message, re.I | re.ASCII)
+    if suffix:
+        message = message[:suffix.start()].rstrip()
+    key = response.request.headers.get('Authorization', '').removeprefix('Bearer ')
+    ids = [response.headers.get(h) for h in (
+        'new-api-request-id', 'x-new-api-request-id', 'x-oneapi-request-id', 'x-request-id')]
+    ids.extend((root.get('request_id'), fields.get('request_id'), suffix and suffix[1]))
+    request_id = next((v for v in ids if isinstance(v, str) and re.fullmatch(r'[\w.-]{1,96}', v, re.ASCII)
+                       and not v.lower().startswith('sk-') and not (key and key in v)), None)
+
+    def safe_text(value):
+        if not isinstance(value, str):
+            return ''
+        line = value[:256].partition('\n')[0].strip()
+        if len(line) > 180 or not line.isprintable() or (key and key in line):
+            return ''
+        if re.search(r'[{}<>\[\]?=]|[a-z0-9+/_-]{64}|://|data:|base64|bearer|authorization|sk-|'
+                     r'api[ _-]?key|password|secret|token:|prompt|input:|content:|messages:|request body|提示词|密钥',
+                     line, re.I):
+            return ''
+        return line
+
+    # 联合类型报错的前几项常常只描述其他分支，例如 role、content。
+    errors = detail if isinstance(detail, list) else ()
+    field_error = next((item for item in errors if isinstance(item, dict)
+                        and isinstance(item.get('loc'), list)
+                        and item['loc'][-2:] == ['image_url', 'detail']), {})
+    bad_detail = (field_error or str(fields.get('param', '')).endswith('image_url.detail')
+                  or 'image_url.detail' in message or "'image_url', 'detail'" in message)
+    if response.status_code in (400, 422) and bad_detail:
+        unknown = (field_error.get('type') == 'extra_forbidden' or fields.get('code') == 'unknown_parameter'
+                   or message[:7].lower() == 'unknown' or 'extra_forbidden' in message)
+        choice = '“不指定”' if unknown else '“高（high）”或“不指定”'
+        reason = f'图像细节（image_url.detail）不受支持，请选择{choice}'
+    elif 'validation error' in message or isinstance(detail, list):
+        reason = '请求参数校验失败'
+    else:
+        reason = safe_text(message) or safe_text(fields.get('code')) or '服务端未返回可显示的错误说明'
+    status = f"{response.status_code} {http_reasons.get(response.status_code, '')}".rstrip()
+    summary = f'API 错误 ({status}): {reason}'
+    return summary + (f' · 请求 ID {request_id}' if request_id else '')
+
+
+def classify_vlm_response(outcome):
+    from dataclasses import replace
+    from togeari.engines.web import default_classify
+
+    result = default_classify(outcome)
+    if result is not None and not isinstance(outcome, BaseException):
+        # 在解码前截取错误，保留引擎对 429、503 的退避策略。
+        return replace(result, error=ValueError(api_error(outcome)))
+    return result
+
+
 def render(graph, image, options):
     import base64
     graph_document(graph)
@@ -115,7 +183,8 @@ def render(graph, image, options):
     if options['request_interval_ms'] > 0:
         time.sleep(options['request_interval_ms'] / 1000)
     response = httpx.post(endpoint + '/chat/completions', headers={'Authorization':'Bearer ' + options['api_key']}, json=request, timeout=vlm_timeout_sec(options, for_httpx=True))
-    response.raise_for_status()
+    if not response.is_success:
+        raise ValueError(api_error(response))
     text = response.json()['choices'][0]['message']['content'].strip()
     if not text:
         raise ValueError('描述结果为空')
@@ -133,7 +202,10 @@ def parse_graph_result(record):
     if record is None:
         raise ValueError('GBC 未返回图分析结果')
     if not record.ok:
-        raise ValueError(str(record.failure))
+        failure = record.failure
+        if isinstance(failure, dict) and failure.get('message'):
+            raise ValueError(failure['message'])
+        raise ValueError(str(failure))
     raw = record.outputs.get('graph')
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         raise ValueError('GBC 未生成有效的图分析结果，无法细化这张图片')
@@ -288,6 +360,8 @@ def build_analysis_parts(config, strict=False, gpu_accel=False):
         registry.NODES[:] = [(no_reply if fn.__name__ == 'no_reply' else fn, outputs, flags)
                             for fn, outputs, flags in original]
         parts = build_parts(config)
+        for unit in parts.slots['vlm'].units:
+            unit.classify = classify_vlm_response
         emit(type='models_ready')
         return parts, failures
     finally:

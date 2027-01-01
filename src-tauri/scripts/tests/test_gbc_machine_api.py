@@ -26,8 +26,12 @@ class MachineApiTests(unittest.TestCase):
                         requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
                         text = 'not JSON' if len(requests) == 1 else json.dumps({
                             'detailed_caption':'A blue square.', 'concise_caption':'A square.', 'elements':[]})
-                        data = json.dumps({'choices':[{'message':{'content':text}, 'finish_reason':'stop'}]}).encode()
+                        if status == 400:
+                            data = json.dumps({'error':{'message':'Invalid image format'}}).encode()
+                        else:
+                            data = json.dumps({'choices':[{'message':{'content':text}, 'finish_reason':'stop'}]}).encode()
                         self.send_response(status)
+                        self.send_header('X-Request-ID', 'req-machine')
                         self.send_header('Content-Type', 'application/json')
                         self.send_header('Content-Length', str(len(data)))
                         self.end_headers()
@@ -55,8 +59,9 @@ class MachineApiTests(unittest.TestCase):
                             self.assertTrue(analyze_graph(machine, source, guard, path.name)['vertices'])
                             self.assertEqual(guard.count, 1)
                         else:
-                            with self.assertRaisesRegex(ValueError, 'GBC 模型请求失败.*400'):
+                            with self.assertRaisesRegex(ValueError, 'GBC 模型请求失败.*400.*Invalid image format.*req-machine'):
                                 analyze_graph(machine, source, guard, path.name)
+                            self.assertEqual(len(requests), 1)
                 finally:
                     server.shutdown()
                     server.server_close()

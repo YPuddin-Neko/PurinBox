@@ -89,7 +89,7 @@ class ExportContractTests(unittest.TestCase):
                        device='cpu', max_nodes=20, max_depth=3, image_size=1024,
                        content_type='caption', output_format='json')
         image = Image.new('RGB', (32, 16))
-        response = Mock()
+        response = Mock(is_success=True)
         post = Mock(return_value=response)
         with patch.dict(sys.modules, {'httpx': SimpleNamespace(post=post)}):
             response.json.return_value = {'choices':[{'message':{'content':'A blue cup on a desk.'}}]}
@@ -101,6 +101,12 @@ class ExportContractTests(unittest.TestCase):
             draft['items'][0]['bbox'][0] += 1
             response.json.return_value = {'choices':[{'message':{'content':json.dumps(draft)}}]}
             with self.assertRaisesRegex(ValueError, '区域框'):
+                render(graph(), image, options)
+            response.is_success = False
+            response.status_code = 503
+            response.request.headers, response.headers = {}, {'x-request-id': 'export-503'}
+            response.json.return_value = {'error': {'message': '模型服务暂时不可用'}}
+            with self.assertRaisesRegex(ValueError, '503.*模型服务暂时不可用.*export-503'):
                 render(graph(), image, options)
 
     def test_worker_reuses_raw_graph_without_loading_models(self):

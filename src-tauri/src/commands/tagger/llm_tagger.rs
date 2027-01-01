@@ -178,7 +178,7 @@ pub fn cancel_llm_tagging() {
 #[tauri::command]
 pub async fn start_llm_tagging(
     app: tauri::AppHandle,
-    options: LlmTaggerOptions,
+    mut options: LlmTaggerOptions,
 ) -> Result<LlmBatchResult, String> {
     static LLM_RUNNING: AtomicBool = AtomicBool::new(false);
     let _busy = crate::commands::BusyGuard::acquire(&LLM_RUNNING, "LLM 打标")?;
@@ -191,6 +191,7 @@ pub async fn start_llm_tagging(
         return Err("GBC 细化需要自然语言分析配置".into());
     }
     crate::commands::begin_run(options.event());
+    llm_client::adapt_image_detail(&app, options.event(), &options.model_name, &mut options.image_detail);
     if options.gbc.as_ref().is_some_and(|g| g.content_type != "caption") {
         return tauri::async_runtime::spawn_blocking(move || super::gbc::run(app, options)).await.map_err(|e| e.to_string())?;
     }
